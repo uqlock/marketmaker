@@ -1,0 +1,3 @@
+# Packages never run install scripts, and versions are saved exactly.
+ignore-scripts=true
+save-exact=true

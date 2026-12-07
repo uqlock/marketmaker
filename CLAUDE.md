@@ -9,13 +9,17 @@ Reply to the user in the user's language. Everything that goes into the reposito
 ## Project overview
 
 - `marketmaker`: the CLI of plugin marketplace maintainers for the browser
-  (uqlock/browser): `key new|show`, `init`, `add`, `sign`, `check`. MIT OR Apache-2.0.
+  (uqlock/browser): `key new|show`, `init`, `add`, `sign`, `check`, and
+  `submission check|fetch` for marketplaces that take pull requests from other
+  publishers. MIT OR Apache-2.0.
 - Formats, signatures and checks live in uqlock/commons (`package`), which this workspace
   depends on by tag. This repository only does file and terminal I/O around them; never
   re-implement a format or a check here. A marketplace must pass here exactly the checks
   the browser applies when it downloads one.
 - Plugin authors' commands (`new`, `build`, `pack`, `sign`, `key rotate`) are
-  uqlock/devkit's. Nothing here talks to a network or a Git server.
+  uqlock/devkit's. Only `check --remote` and `submission` download packages (HTTPS,
+  bounded, redirects under the browser's rule); nothing here talks to a Git server or
+  runs `git` or `gh`, and no command that opens a key talks to a network.
 
 ## Repository map
 
@@ -24,6 +28,10 @@ Cargo.toml            workspace; commons dependency by tag
 crates/marketmaker/   the CLI
   src/main.rs         command line, key files
   src/marketplace.rs  init, add, sign, check
+  src/remote.rs       package downloads as the browser makes them
+  src/registry.rs     submission files: publishers/*.toml, plugins/*.toml (hostile input)
+  src/review.rs       review labels from capability grades and differences
+  src/submission.rs   submission check (CI) and fetch (maintainer); tests in submission/
   src/unchecked.rs    manifests parsed without the browser's catalogs
   src/passphrase.rs   passphrases from a file or the terminal
   tests/cli.rs        the binary on throwaway directories

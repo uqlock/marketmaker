@@ -97,7 +97,7 @@ fn sign_and_write(
 }
 
 /// Reads `index.json` and its signature from `dir`.
-fn read_index(dir: &Path) -> Result<(Vec<u8>, Vec<u8>), String> {
+pub(crate) fn read_index(dir: &Path) -> Result<(Vec<u8>, Vec<u8>), String> {
     let bytes = read_bounded(&dir.join(INDEX_FILE), MAX_INDEX)?;
     let signature = read_bounded(&dir.join(SIGNATURE_FILE), SIGNATURE_LEN)?;
     Ok((bytes, signature))
@@ -192,7 +192,9 @@ fn readme(index: &Index) -> String {
 
 /// A package's bytes checked as an install checks them, as far as this tool can: layout,
 /// signature, digests, manifest and the files it names. Signed packages only.
-fn checked_package(bytes: &[u8]) -> Result<(Package<'_>, package::manifest::Manifest), String> {
+pub(crate) fn checked_package(
+    bytes: &[u8],
+) -> Result<(Package<'_>, package::manifest::Manifest), String> {
     let read = container::read(bytes).map_err(|e| e.to_string())?;
     if read.is_unsigned() {
         return Err("the package is not signed; sign it with devkit sign".to_string());
@@ -515,7 +517,7 @@ fn check_listed(dir: &Path, entry: &Entry) -> Result<(), String> {
 /// Checks the package `bytes` (named `shown` in messages) against `entry`: its size
 /// and SHA-256 first, as the browser checks a download before reading anything else of
 /// it, then the package itself and what the entry says about it.
-fn check_bytes(entry: &Entry, bytes: &[u8], shown: &str) -> Result<(), String> {
+pub(crate) fn check_bytes(entry: &Entry, bytes: &[u8], shown: &str) -> Result<(), String> {
     if bytes.len() as u64 != entry.size {
         return Err(format!(
             "{shown} is {} bytes, the index says {}",

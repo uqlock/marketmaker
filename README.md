@@ -11,8 +11,8 @@ instead. Users add a marketplace in the browser with its URL and its key's finge
 packages in it, and checks a checkout the way the browser checks what it downloads. Every
 format, signature and check comes from the `package` crate of
 [uqlock/commons](https://github.com/uqlock/commons), the same code the browser uses.
-Only `check --remote` talks to a network, to download the listed packages as the
-browser would; committing, pushing and making releases is yours.
+Only `check --remote` and the `submission` commands talk to a network, to download
+packages as the browser would; committing, pushing and making releases is yours.
 
 Plugin authors build, pack and sign packages with
 [devkit](https://github.com/uqlock/devkit).
@@ -75,6 +75,92 @@ install the new version until you do. `check --remote` downloads every listed pa
 from the address the browser will use, following GitHub's redirect to its asset host
 under the browser's rules, and checks it against the index; run it in CI after each
 push.
+
+### Submissions from other publishers
+
+A marketplace on GitHub can take plugins from other publishers through pull requests,
+as the official registry does. Publishers add two kinds of files, which never list
+anything by themselves:
+
+- `publishers/<fingerprint>.toml`, named after the key's short fingerprint
+  (`devkit key show`):
+
+  ```toml
+  name = "Example Org"            # every manifest signed by this key gives it as publisher.name
+  key = "<64 hex digits>"         # the public key, as `devkit key show` prints it
+  github = ["alice", "bob"]       # GitHub accounts that may submit for this key
+  ```
+
+- `plugins/<id>.toml`, one per plugin:
+
+  ```toml
+  id = "org.example.hello"
+  publisher = "ABCD-EFGH-IJKL-MNOP-QRST"   # the publisher file's fingerprint
+  source = "https://github.com/example/hello"
+
+  [package]                                 # the version to list
+  version = "0.1.0"
+  url = "https://github.com/example/hello/releases/download/v0.1.0/org.example.hello-0.1.0.nlplugin"
+  sha256 = "<sha256sum of the package>"
+  ```
+
+CI runs `submission check` on every pull request. It needs no key and reads the pull
+request only as data: `--base` is a checkout of the base branch, `--head` one of the
+merge result, `--submitter` the pull request's author.
+
+```sh
+marketmaker submission check --base base --head head --submitter alice \
+  --remote https://raw.githubusercontent.com/<owner>/<repo>/HEAD/ \
+  --fingerprint <marketplace fingerprint> --result result.json
+```
+
+It refuses a pull request that changes anything but one `plugins/<id>.toml` (and at
+most that plugin's publisher file) or one publisher file alone, removes a file, or adds
+a link. Who may submit comes from the base branch only: an existing publisher file's
+`github` list must name the author, and a new publisher file is labelled
+`new-publisher` for a maintainer to confirm who it is. Anyone can copy a public key,
+so a new publisher file for a key that already signs listed plugins is refused: a
+maintainer adds those. The package is downloaded over
+HTTPS (redirects only under the browser's rule, at most 16 MiB), its SHA-256 compared
+with the plugin file's before anything else, and then checked as `add` checks it:
+signed by the publisher file's key, a valid manifest whose id, version and publisher
+name are the files', newer than the listed version, and for a listed plugin signed by
+its listed key or one that key rotated to, so no one can take another publisher's id.
+Publisher and plugin names too close to another publisher's or plugin's are refused.
+The result names the labels the pull request needs:
+
+| Label | When | Review |
+|---|---|---|
+| `capabilities-added` | an update lists a capability the listed version does not | the reviewer confirms the reason the pull request gives |
+| `new-host` | an update adds a `net:<host>` | as above |
+| `high-grade` | the version lists a High or Critical capability | the reviewer checks the plugin needs it |
+| `sensitive` | the version lists a Sensitive capability, or one `marketmaker` does not know | source review at its tag, a reproducible build, both maintainers approve |
+| `new-publisher` | the publisher file is new | a maintainer confirms the publisher |
+| `publisher-changed` | an existing publisher file changes | a maintainer confirms the change |
+
+For an update, the listed version is downloaded from its release to compare
+capabilities. The grades copy the browser's `docs/plugins/permissions.md`; labels guide
+the review and are no acceptance check.
+
+After merging, a maintainer lists the plugin in three steps, each with one kind of
+access:
+
+```sh
+# 1. Network, no key: the same checks against the merged checkout, and the package
+#    written to upload/<id>-<version>/ (prints its path and release tag).
+marketmaker submission fetch . org.example.hello --remote https://raw.githubusercontent.com/<owner>/<repo>/HEAD/
+# 2. Key, no network: list and sign.
+marketmaker add . upload/org.example.hello-0.1.0/org.example.hello-0.1.0.nlplugin --key market.key
+# 3. GitHub, no key: attach the package to its release, commit the index, push.
+gh release create org.example.hello-0.1.0 upload/org.example.hello-0.1.0/org.example.hello-0.1.0.nlplugin
+git add index.json index.json.sig && git commit -m "feat: list org.example.hello 0.1.0"
+```
+
+The package is attached to the marketplace's own release because the browser derives
+every package's address from the marketplace's URL (ADR 0076): an index never points
+at the publisher's host. A CI result is advice for the reviewer, not a gate: the check
+workflow of a pull request runs as the pull request has it, so `submission fetch`
+checks everything again on the maintainer's machine before the key is used.
 
 ## Build and test
 

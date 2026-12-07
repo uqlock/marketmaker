@@ -716,3 +716,322 @@ fn the_remote_check_needs_a_marketplace_url_the_browser_accepts() {
         assert!(error.contains("the marketplace URL"), "{url}: {error}");
     }
 }
+
+/// Serves `body` at every path of a local port, over plain HTTP, for as long as the
+/// test runs; returns the port. Debug builds of `marketmaker` download from it when
+/// `MARKETMAKER_TEST_LOCAL_HTTP` is `1`.
+fn serve(body: Vec<u8>) -> u16 {
+    use std::io::{BufRead, BufReader, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+            }
+            let head = format!(
+                "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(head.as_bytes());
+            let _ = stream.write_all(&body);
+        }
+    });
+    port
+}
+
+/// Runs `marketmaker` with plain HTTP to 127.0.0.1 allowed (debug builds only).
+fn marketmaker_local(dir: &Scratch, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_marketmaker"))
+        .args(args)
+        .current_dir(&dir.0)
+        .env("MARKETMAKER_TEST_LOCAL_HTTP", "1")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap()
+}
+
+fn copy_dir(from: &Path, to: &Path) {
+    fs::create_dir_all(to).unwrap();
+    for entry in fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        if entry.file_type().unwrap().is_dir() {
+            copy_dir(&entry.path(), &to.join(entry.file_name()));
+        } else {
+            fs::copy(entry.path(), to.join(entry.file_name())).unwrap();
+        }
+    }
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::Digest;
+    sha2::Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+const MARKET_URL: &str = "https://raw.githubusercontent.com/example/market/HEAD/";
+
+/// A marketplace with packages in releases checked out twice, as a pull request's
+/// base branch (`base`) and its merge result (`head`), and a publisher's signed
+/// package served locally; returns the package's URL.
+fn submission_setup(dir: &Scratch) -> String {
+    new_key(dir, "market.key");
+    new_key(dir, "publisher.key");
+    ok(marketplace(
+        dir,
+        &[
+            "init",
+            "market",
+            "--name",
+            "Example plugins",
+            "--key",
+            "market.key",
+            "--packages",
+            "github-releases",
+        ],
+    ));
+    copy_dir(&dir.path("market"), &dir.path("base"));
+    copy_dir(&dir.path("market"), &dir.path("head"));
+    let name = signed_package(dir, "1.2.0", "publisher.key");
+    let bytes = fs::read(dir.path(&name)).unwrap();
+    let port = serve(bytes.clone());
+    let url = format!("http://127.0.0.1:{port}/{name}");
+    let key = public_key(&dir.path("publisher.key"));
+    let fingerprint = key.fingerprint().to_string();
+    dir.write(
+        &format!("head/publishers/{fingerprint}.toml"),
+        format!(
+            "name = \"Example Org\"\nkey = \"{}\"\ngithub = [\"alice\"]\n",
+            key.to_hex()
+        )
+        .as_bytes(),
+    );
+    dir.write(
+        &format!("head/plugins/{WEATHER}.toml"),
+        format!(
+            "id = \"{WEATHER}\"\npublisher = \"{fingerprint}\"\n\
+             source = \"https://github.com/example/weather\"\n\n[package]\n\
+             version = \"1.2.0\"\nurl = \"{url}\"\nsha256 = \"{}\"\n",
+            sha256_hex(&bytes)
+        )
+        .as_bytes(),
+    );
+    url
+}
+
+fn submission_check(dir: &Scratch, submitter: &str) -> Output {
+    marketmaker_local(
+        dir,
+        &[
+            "submission",
+            "check",
+            "--base",
+            "base",
+            "--head",
+            "head",
+            "--submitter",
+            submitter,
+            "--remote",
+            MARKET_URL,
+            "--result",
+            "result.json",
+        ],
+    )
+}
+
+#[test]
+fn a_submission_is_checked_then_fetched_and_listed() {
+    let dir = Scratch::new("submission");
+    submission_setup(&dir);
+
+    let out = ok(submission_check(&dir, "Alice"));
+    assert!(
+        out.contains("org.example.weather 1.2.0 (Weather) by Example Org"),
+        "{out}"
+    );
+    assert!(out.contains("labels: new-publisher"), "{out}");
+    assert_eq!(
+        fs::read_to_string(dir.path("result.json")).unwrap(),
+        "{\"labels\": [\"new-publisher\"]}\n"
+    );
+
+    // The merged checkout: fetched, then listed by `add` with the marketplace's key.
+    let out = ok(marketmaker_local(
+        &dir,
+        &[
+            "submission",
+            "fetch",
+            "head",
+            WEATHER,
+            "--remote",
+            MARKET_URL,
+        ],
+    ));
+    let package = format!("head/upload/{WEATHER}-1.2.0/{WEATHER}-1.2.0.nlplugin");
+    assert!(out.contains(&format!("package: {package}")), "{out}");
+    assert!(
+        out.contains(&format!("release tag: {WEATHER}-1.2.0")),
+        "{out}"
+    );
+    ok(marketplace(
+        &dir,
+        &["add", "head", &package, "--key", "market.key"],
+    ));
+    let out = ok(marketmaker(&dir, &["check", "head"]));
+    assert!(out.contains("1 plugin(s), serial 2"), "{out}");
+
+    // Listed now, the same version is no longer newer.
+    let error = failed(
+        marketmaker_local(
+            &dir,
+            &[
+                "submission",
+                "fetch",
+                "head",
+                WEATHER,
+                "--remote",
+                MARKET_URL,
+            ],
+        ),
+        1,
+    );
+    assert!(
+        error.contains("is not newer than the listed 1.2.0"),
+        "{error}"
+    );
+}
+
+#[test]
+fn submissions_are_refused_for_what_they_must_not_do() {
+    let dir = Scratch::new("submission-refusals");
+    let url = submission_setup(&dir);
+
+    // An author the new publisher file does not list.
+    let error = failed(submission_check(&dir, "mallory"), 1);
+    assert!(
+        error.contains("mallory is not in the github list"),
+        "{error}"
+    );
+    assert!(!dir.path("result.json").exists());
+
+    // Plain HTTP without the debug hook is refused when the plugin file is read.
+    let error = failed(
+        marketmaker(
+            &dir,
+            &[
+                "submission",
+                "check",
+                "--base",
+                "base",
+                "--head",
+                "head",
+                "--submitter",
+                "alice",
+                "--remote",
+                MARKET_URL,
+            ],
+        ),
+        1,
+    );
+    assert!(error.contains("does not start with https://"), "{error}");
+
+    // A digest that is not the package's.
+    let plugin_file = dir.path(&format!("head/plugins/{WEATHER}.toml"));
+    let original = fs::read_to_string(&plugin_file).unwrap();
+    let digest = original.lines().last().unwrap().to_string();
+    let wrong = format!("sha256 = \"{}\"", "0".repeat(64));
+    fs::write(&plugin_file, original.replace(&digest, &wrong)).unwrap();
+    let error = failed(submission_check(&dir, "alice"), 1);
+    assert!(
+        error.contains(&format!("the package at {url} has the SHA-256")),
+        "{error}"
+    );
+    fs::write(&plugin_file, &original).unwrap();
+
+    // Anything besides the submission files.
+    for (path, contents) in [
+        ("head/index.json", b"{}".as_slice()),
+        ("head/.github/workflows/check.yml", b"on: push"),
+        ("head/plugins/org.example.other.toml", b"id = 1"),
+    ] {
+        let before = fs::read(dir.path(path)).ok();
+        dir.write(path, contents);
+        let error = failed(submission_check(&dir, "alice"), 1);
+        assert!(
+            error.contains("the submission is refused"),
+            "{path}: {error}"
+        );
+        match before {
+            Some(bytes) => fs::write(dir.path(path), bytes).unwrap(),
+            None => fs::remove_file(dir.path(path)).unwrap(),
+        }
+    }
+    // Put back, the submission passes again.
+    ok(submission_check(&dir, "alice"));
+}
+
+#[test]
+fn submission_command_line_mistakes_are_usage_errors() {
+    let dir = Scratch::new("submission-usage");
+    for args in [
+        &[
+            "submission",
+            "check",
+            "--base",
+            "b",
+            "--head",
+            "h",
+            "--remote",
+            MARKET_URL,
+        ][..],
+        &[
+            "submission",
+            "check",
+            "--base",
+            "b",
+            "--head",
+            "h",
+            "--submitter",
+            "a",
+        ],
+        &[
+            "submission",
+            "check",
+            "--base",
+            "b",
+            "--head",
+            "h",
+            "--submitter",
+            "not a login",
+            "--remote",
+            MARKET_URL,
+        ],
+        &["submission", "fetch", "market", "--remote", MARKET_URL],
+        &[
+            "submission",
+            "fetch",
+            "market",
+            "Not.An.Id",
+            "--remote",
+            MARKET_URL,
+        ],
+        &[
+            "submission",
+            "fetch",
+            "market",
+            WEATHER,
+            "--remote",
+            "http://example.org/",
+        ],
+        &["submission", "list"],
+    ] {
+        failed(marketmaker(&dir, args), 2);
+    }
+}

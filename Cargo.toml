@@ -42,6 +42,14 @@ libc = "0.2.191"
 # following redirects itself (GitHub release assets). The blocking client with rustls
 # the browser already uses (ureq 3.5.2 in its lockfile); maintained, MIT OR Apache-2.0.
 ureq = "3.5.2"
+# `submission check|fetch`: the registry's submission files (`publishers/*.toml`,
+# `plugins/*.toml`), written by hand by plugin authors, where TOML reads better than
+# JSON. toml-rs is the parser cargo uses; maintained, MIT OR Apache-2.0; its parser
+# limits nesting unless the `unbounded` feature is on. Without `display` (no writer).
+toml = { version = "1.2.3", default-features = false, features = ["std", "parse", "serde"] }
+# Derived deserializers for those files, refusing unknown fields; already in the
+# lockfile through `package`.
+serde = { version = "1.0.229", features = ["derive"] }
 
 
 [profile.dev.package.argon2]

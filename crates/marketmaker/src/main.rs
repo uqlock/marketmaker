@@ -1,14 +1,18 @@
 //! `marketmaker`: the tool of a plugin marketplace's maintainers.
 //!
 //! It makes and shows marketplace keys (key files like publishers' keys), and keeps a
-//! marketplace: its signed index and the packages it lists (`marketplace`).
+//! marketplace: its signed index and the packages it lists (`marketplace`), and checks
+//! plugins other publishers submit to it through pull requests (`submission`).
 //! Every format, signature and check lives in the `package` crate (uqlock/commons),
 //! which the browser uses to verify what this tool writes; this binary only reads and
 //! writes files, asks for passphrases and draws randomness from the operating system.
 
 mod marketplace;
 mod passphrase;
+mod registry;
 mod remote;
+mod review;
+mod submission;
 mod unchecked;
 
 use package::key::{PublicKey, SEED_LEN, SigningKey};
@@ -31,6 +35,11 @@ usage:
                   [--upload <dir>] [--passphrase-file <file>]
   marketmaker sign <dir> --key <key-file> [--days <n>] [--passphrase-file <file>]
   marketmaker check <dir> [--fingerprint <fingerprint>] [--remote <url>]
+  marketmaker submission check --base <dir> --head <dir> --submitter <github-user>
+                               --remote <url> [--fingerprint <fingerprint>]
+                               [--result <file>]
+  marketmaker submission fetch <dir> <plugin-id> --remote <url>
+                               [--fingerprint <fingerprint>] [--upload <dir>]
 
 A passphrase file holds the passphrase, optionally followed by one line break. Without
 one, the passphrase is asked for on the terminal. A marketplace's index is signed with
@@ -40,7 +49,12 @@ its own key (made with `key new`) and is valid for --days days (default 90, at m
 --packages github-releases keeps the packages out of the repository, attached to its
 GitHub releases (tag <id>-<version>); `add` then leaves each package in --upload
 (default <dir>/upload) for you to attach, and `check --remote <url>` downloads every
-listed package from where the browser will, with <url> as users add the marketplace.";
+listed package from where the browser will, with <url> as users add the marketplace.
+
+`submission check` checks a pull request to a marketplace that takes submissions
+(publishers/<fingerprint>.toml, plugins/<id>.toml): <base> is its base branch, <head>
+its merge result. `submission fetch` checks a merged plugins/<id>.toml again and writes
+its package where `add` takes it. Neither opens a key.";
 
 /// How a command failed.
 enum Failure {
@@ -148,9 +162,66 @@ fn run(args: &[String]) -> Result<(), Failure> {
                 &remote::Http::new(false),
             )
         }
+        ["submission", "check", rest @ ..] => {
+            let args = Args::parse(
+                rest,
+                &[
+                    "--base",
+                    "--head",
+                    "--submitter",
+                    "--remote",
+                    "--fingerprint",
+                    "--result",
+                ],
+                0,
+            )?;
+            let local_http = local_http();
+            submission::check(
+                &args.required("--base")?,
+                &args.required("--head")?,
+                args.value("--submitter")
+                    .ok_or_else(|| missing("--submitter"))?,
+                args.value("--fingerprint"),
+                args.value("--remote").ok_or_else(|| missing("--remote"))?,
+                args.path("--result"),
+                &remote::Http::new(local_http),
+                local_http,
+            )
+        }
+        ["submission", "fetch", rest @ ..] => {
+            let args = Args::parse(rest, &["--remote", "--fingerprint", "--upload"], 2)?;
+            let local_http = local_http();
+            submission::fetch(
+                Path::new(&args.positional[0]),
+                &args.positional[1],
+                args.value("--fingerprint"),
+                args.value("--remote").ok_or_else(|| missing("--remote"))?,
+                args.path("--upload"),
+                &remote::Http::new(local_http),
+                local_http,
+            )
+        }
         [] => Err(Failure::Usage("no command".to_string())),
         [command, ..] => Err(Failure::Usage(format!("unknown command {command:?}"))),
     }
+}
+
+/// The environment variable that lets a debug build download submitted packages over
+/// plain HTTP from 127.0.0.1, for the integration tests' local server.
+#[cfg(debug_assertions)]
+const LOCAL_HTTP_VAR: &str = "MARKETMAKER_TEST_LOCAL_HTTP";
+
+/// Whether submitted packages may come over plain HTTP from 127.0.0.1: only in a debug
+/// build with [`LOCAL_HTTP_VAR`] set to `1`. Release builds (`cargo install`) do not
+/// contain the check, so nothing in their environment turns HTTP on.
+#[cfg(debug_assertions)]
+fn local_http() -> bool {
+    std::env::var_os(LOCAL_HTTP_VAR).is_some_and(|value| value == "1")
+}
+
+#[cfg(not(debug_assertions))]
+fn local_http() -> bool {
+    false
 }
 
 fn missing(option: &str) -> Failure {

@@ -437,11 +437,19 @@ pub(crate) fn check(
             "The packages are in GitHub releases and were not checked; add --remote \
              <the marketplace's URL> to download and check them."
         ),
-        (_, Some(base)) => println!(
-            "Downloaded and checked {} package(s) from {}.",
-            index.plugins.len(),
-            index::origin_of(base)
-        ),
+        (_, Some(base)) => {
+            // Name where the packages came from: for GitHub releases that is github.com,
+            // not the base URL's host.
+            let first = index
+                .plugins
+                .first()
+                .and_then(|entry| index.package_url(base, entry).ok());
+            println!(
+                "Downloaded and checked {} package(s) from {}.",
+                index.plugins.len(),
+                index::origin_of(first.as_deref().unwrap_or(base))
+            )
+        }
         (Packages::Tree, None) => {}
     }
     Ok(())

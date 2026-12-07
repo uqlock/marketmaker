@@ -66,7 +66,7 @@ marketmaker init market --name "Example plugins" --key market.key --packages git
 marketmaker add market org.example.hello-0.1.0.nlplugin --key market.key
 gh release create org.example.hello-0.1.0 market/upload/org.example.hello-0.1.0/org.example.hello-0.1.0.nlplugin
 git -C market add index.json index.json.sig && git -C market commit -m "add org.example.hello 0.1.0" && git -C market push
-marketmaker check market --remote https://github.com/<owner>/<repo>
+marketmaker check market --remote https://raw.githubusercontent.com/<owner>/<repo>/HEAD/
 ```
 
 `add` leaves the package in `upload/` (Git ignores it; `--upload <dir>` puts it

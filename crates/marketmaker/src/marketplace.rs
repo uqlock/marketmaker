@@ -173,7 +173,7 @@ fn readme(index: &Index) -> String {
          To add it in the browser (Settings, Plugins, Marketplaces), enter:\n\
          \n\
          - the address this repository's files are served from (for a GitHub repository,\n\
-         \x20 `https://github.com/<owner>/<repository>`);\n\
+         \x20 `https://raw.githubusercontent.com/<owner>/<repository>/HEAD/`);\n\
          - the key fingerprint `{short}`\n\
          \x20 (in full: `{full}`).\n\
          \n\

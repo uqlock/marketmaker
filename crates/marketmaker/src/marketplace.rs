@@ -1,5 +1,5 @@
-//! `devkit marketplace`: the maintainers' commands for a marketplace repository
-//! (ADR 0039, `docs/plugins/marketplaces.md`).
+//! `marketmaker init|add|sign|check`: the maintainers' commands for a marketplace
+//! repository (the browser's ADR 0039, `docs/plugins/marketplaces.md`).
 //!
 //! A marketplace is a directory under version control holding `index.json`, its
 //! signature and the packages it lists, served as files from a base URL. These commands
@@ -9,7 +9,7 @@
 //! as an install. Nothing here talks to a network or a Git server; committing and
 //! pushing is the maintainer's.
 
-use crate::project::{Unchecked, parse as parse_manifest};
+use crate::unchecked::{Unchecked, parse as parse_manifest};
 use crate::{Failure, open_key, read_bounded, read_key_file, write_replacing};
 use package::container::{self, MAX_PACKAGE, Package};
 use package::index::{
@@ -84,7 +84,7 @@ fn read_index(dir: &Path) -> Result<(Vec<u8>, Vec<u8>), String> {
     Ok((bytes, signature))
 }
 
-/// `devkit marketplace init`: a new marketplace in `dir` with an empty index signed by
+/// `marketmaker init`: a new marketplace in `dir` with an empty index signed by
 /// the key at `key_path`, and a README saying how users add it.
 pub(crate) fn init(
     dir: &Path,
@@ -120,7 +120,7 @@ pub(crate) fn init(
     println!("key fingerprint: {}", key.fingerprint());
     println!("expires: {}", index::format_time(index.expires));
     println!(
-        "Add signed packages with: devkit marketplace add {} <package-file> --key {}",
+        "Add signed packages with: marketmaker add {} <package-file> --key {}",
         dir.display(),
         key_path.display()
     );
@@ -144,9 +144,9 @@ fn readme(index: &Index) -> String {
          Every plugin is signed by its publisher, and the browser shows what it asks for\n\
          before installing it.\n\
          \n\
-         Maintainers: `devkit marketplace add` lists a signed package, `devkit marketplace\n\
-         sign` signs the index again (at least every 180 days, or it expires), and\n\
-         `devkit marketplace check` checks a checkout.\n",
+         Maintainers: `marketmaker add` lists a signed package, `marketmaker sign`\n\
+         signs the index again (at least every 180 days, or it expires), and\n\
+         `marketmaker check` checks a checkout.\n",
         name = index.name,
         short = index.key.fingerprint(),
         full = index.key.fingerprint().full(),
@@ -169,7 +169,7 @@ fn checked_package(bytes: &[u8]) -> Result<(Package<'_>, package::manifest::Mani
     Ok((package, manifest))
 }
 
-/// `devkit marketplace add`: lists the signed package at `package_path` in the
+/// `marketmaker add`: lists the signed package at `package_path` in the
 /// marketplace in `dir`, replacing the plugin's earlier version, and signs the index.
 pub(crate) fn add(
     dir: &Path,
@@ -191,7 +191,7 @@ pub(crate) fn add(
     }
     let mut index = index::open(&bytes, &signature, Pin::Key(&key)).map_err(|why| {
         format!(
-            "{}: {why}; if it was edited by hand, sign it again with devkit marketplace sign",
+            "{}: {why}; if it was edited by hand, sign it again with marketmaker sign",
             dir.join(INDEX_FILE).display()
         )
     })?;
@@ -268,7 +268,7 @@ pub(crate) fn add(
     Ok(())
 }
 
-/// `devkit marketplace sign`: checks the marketplace in `dir` (its index may have been
+/// `marketmaker sign`: checks the marketplace in `dir` (its index may have been
 /// edited by hand, for example to remove a plugin), raises the serial, renews the
 /// expiry and signs the index.
 pub(crate) fn sign(
@@ -305,7 +305,7 @@ pub(crate) fn sign(
     Ok(())
 }
 
-/// `devkit marketplace check`: the index's signature (with the key `fingerprint` names,
+/// `marketmaker check`: the index's signature (with the key `fingerprint` names,
 /// when given), the index, its expiry, and every package against its entry; files in
 /// the packages directory that the index does not list are problems too.
 pub(crate) fn check(dir: &Path, fingerprint: Option<&str>) -> Result<(), Failure> {

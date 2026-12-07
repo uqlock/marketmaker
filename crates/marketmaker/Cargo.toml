@@ -1,18 +1,19 @@
 [package]
-name = "devkit"
+name = "marketmaker"
 version = "0.0.1"
 edition.workspace = true
 publish.workspace = true
-# Plugin authors build and sign their packages with this tool.
+# Marketplace maintainers keep their marketplaces with this tool.
 license = "MIT OR Apache-2.0"
 
 [lints]
 workspace = true
 
 [dependencies]
-# Package format, signing and key files; this crate only does the file and terminal I/O.
-package = { path = "../package" }
-# Publisher keys, salts and nonces from the operating system's CSPRNG.
+# Package format, indexes, signing and key files; this crate only does the file and
+# terminal I/O.
+package.workspace = true
+# Marketplace keys, salts and nonces from the operating system's CSPRNG.
 getrandom.workspace = true
 # SHA-256 of packages listed in a marketplace's index, as the browser checks them.
 sha2.workspace = true

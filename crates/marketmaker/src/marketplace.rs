@@ -2,18 +2,23 @@
 //! repository (the browser's ADR 0039, `docs/plugins/marketplaces.md`).
 //!
 //! A marketplace is a directory under version control holding `index.json`, its
-//! signature and the packages it lists, served as files from a base URL. These commands
-//! write and sign the index with the marketplace's key on the maintainer's machine and
-//! check a checkout the way the browser checks what it downloads: the index with the
-//! `package` crate's parser and signature rules, and every package with the same checks
-//! as an install. Nothing here talks to a network or a Git server; committing and
-//! pushing is the maintainer's.
+//! signature and the packages it lists, served as files from a base URL. The packages
+//! are in the tree, or, for a repository on GitHub, attached to its releases (the
+//! browser's ADR 0076): then `add` leaves the package in an upload directory for the
+//! maintainer to attach to a release, and never uploads it. These commands write and
+//! sign the index with the marketplace's key on the maintainer's machine and check a
+//! checkout the way the browser checks what it downloads: the index with the `package`
+//! crate's parser and signature rules, and every package with the same checks as an
+//! install. Only `check --remote` talks to a network, to download the packages from the
+//! addresses the browser derives (`remote`); committing, pushing and making releases
+//! is the maintainer's.
 
+use crate::remote::{Fetch, download};
 use crate::unchecked::{Unchecked, parse as parse_manifest};
 use crate::{Failure, open_key, read_bounded, read_key_file, write_replacing};
 use package::container::{self, MAX_PACKAGE, Package};
 use package::index::{
-    self, Entry, INDEX_FILE, Index, MAX_INDEX, PACKAGES_DIR, Pin, SIGNATURE_FILE,
+    self, Entry, INDEX_FILE, Index, MAX_INDEX, PACKAGES_DIR, Packages, Pin, SIGNATURE_FILE,
 };
 use package::key::{PublicKey, SIGNATURE_LEN};
 use package::keyfile;
@@ -24,6 +29,20 @@ use std::path::Path;
 
 /// Days an index stays valid after signing unless `--days` says otherwise.
 pub(crate) const DEFAULT_DAYS: i64 = 90;
+
+/// Where `add` leaves packages for GitHub releases unless `--upload` says otherwise:
+/// a directory of the marketplace's checkout that `init` has Git ignore.
+pub(crate) const UPLOAD_DIR: &str = "upload";
+
+/// Parses `--packages`: `tree` (the default) or `github-releases`.
+pub(crate) fn packages(text: Option<&str>) -> Result<Packages, Failure> {
+    match text {
+        None => Ok(Packages::Tree),
+        Some(text) => Packages::parse(text).ok_or_else(|| {
+            Failure::Usage("--packages must be tree or github-releases".to_string())
+        }),
+    }
+}
 
 /// Seconds since the Unix epoch, from the system clock.
 fn now() -> Result<i64, String> {
@@ -91,9 +110,10 @@ pub(crate) fn init(
     name: &str,
     key_path: &Path,
     days: i64,
+    packages: Packages,
     passphrase_file: Option<&Path>,
 ) -> Result<(), Failure> {
-    for file in [INDEX_FILE, SIGNATURE_FILE, "README.md"] {
+    for file in [INDEX_FILE, SIGNATURE_FILE, "README.md", ".gitignore"] {
         if fs::symlink_metadata(dir.join(file)).is_ok() {
             return Err(Failure::Failed(format!(
                 "{} already exists; a marketplace is never overwritten",
@@ -107,6 +127,7 @@ pub(crate) fn init(
         name: name.to_string(),
         key,
         serial: 1,
+        packages,
         generated,
         expires: generated + days * 86_400,
         plugins: Vec::new(),
@@ -116,6 +137,13 @@ pub(crate) fn init(
     fs::create_dir_all(dir).map_err(|err| format!("cannot create {}: {err}", dir.display()))?;
     sign_and_write(dir, &index, key_path, passphrase_file)?;
     write_replacing(&dir.join("README.md"), readme(&index).as_bytes())?;
+    if packages == Packages::GithubReleases {
+        write_replacing(
+            &dir.join(".gitignore"),
+            format!("# Packages waiting to be attached to their releases.\n/{UPLOAD_DIR}/\n")
+                .as_bytes(),
+        )?;
+    }
     println!("wrote a marketplace in {}", dir.display());
     println!("key fingerprint: {}", key.fingerprint());
     println!("expires: {}", index::format_time(index.expires));
@@ -128,10 +156,18 @@ pub(crate) fn init(
 }
 
 fn readme(index: &Index) -> String {
+    let location = match index.packages {
+        Packages::Tree => format!("the plugins in `{PACKAGES_DIR}/`"),
+        Packages::GithubReleases => {
+            "the plugins, whose packages are attached to this repository's releases (one \
+             release per version, tagged `<id>-<version>`),"
+                .to_string()
+        }
+    };
     format!(
         "# {name}\n\
          \n\
-         A plugin marketplace: `{INDEX_FILE}` lists the plugins in `{PACKAGES_DIR}/`, and\n\
+         A plugin marketplace: `{INDEX_FILE}` lists {location} and\n\
          `{SIGNATURE_FILE}` is its signature by the marketplace's key.\n\
          \n\
          To add it in the browser (Settings, Plugins, Marketplaces), enter:\n\
@@ -146,7 +182,8 @@ fn readme(index: &Index) -> String {
          \n\
          Maintainers: `marketmaker add` lists a signed package, `marketmaker sign`\n\
          signs the index again (at least every 180 days, or it expires), and\n\
-         `marketmaker check` checks a checkout.\n",
+         `marketmaker check` checks a checkout (`--remote <url>` downloads every listed\n\
+         package as the browser does).\n",
         name = index.name,
         short = index.key.fingerprint(),
         full = index.key.fingerprint().full(),
@@ -171,11 +208,16 @@ fn checked_package(bytes: &[u8]) -> Result<(Package<'_>, package::manifest::Mani
 
 /// `marketmaker add`: lists the signed package at `package_path` in the
 /// marketplace in `dir`, replacing the plugin's earlier version, and signs the index.
+/// With packages in the tree, the package is copied to its path and the earlier one
+/// removed; with packages in GitHub releases, it is copied to `<upload>/<tag>/<file>`
+/// (`upload` defaults to `dir`'s [`UPLOAD_DIR`]) for the maintainer to attach to the
+/// release of that tag.
 pub(crate) fn add(
     dir: &Path,
     package_path: &Path,
     key_path: &Path,
     days: i64,
+    upload: Option<&Path>,
     passphrase_file: Option<&Path>,
 ) -> Result<(), Failure> {
     let key = public_key(key_path)?;
@@ -195,6 +237,11 @@ pub(crate) fn add(
             dir.join(INDEX_FILE).display()
         )
     })?;
+    if index.packages == Packages::Tree && upload.is_some() {
+        return Err(Failure::Usage(
+            "--upload is only for a marketplace whose packages are in GitHub releases".to_string(),
+        ));
+    }
     let package_bytes = read_bounded(package_path, MAX_PACKAGE)?;
     let (package, manifest) = checked_package(&package_bytes)
         .map_err(|why| format!("{}: {why}", package_path.display()))?;
@@ -224,7 +271,14 @@ pub(crate) fn add(
         sha256: Sha256::digest(&package_bytes).into(),
         size: package_bytes.len() as u64,
     };
-    let target = dir.join(entry.package_path());
+    let target = match index.packages {
+        Packages::Tree => dir.join(entry.package_path()),
+        Packages::GithubReleases => upload
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| dir.join(UPLOAD_DIR))
+            .join(index::release_tag(&entry.id, &entry.version))
+            .join(index::package_file(&entry.id, &entry.version)),
+    };
     index.plugins.retain(|e| e.id != entry.id);
     index.plugins.push(entry.clone());
     index.plugins.sort_by(|a, b| a.id.cmp(&b.id));
@@ -243,7 +297,7 @@ pub(crate) fn add(
     write_replacing(&target, &package_bytes)?;
     write_replacing(&dir.join(INDEX_FILE), &new_bytes)?;
     write_replacing(&dir.join(SIGNATURE_FILE), &new_signature)?;
-    if let Some(earlier) = earlier {
+    if let Some(earlier) = earlier.filter(|_| index.packages == Packages::Tree) {
         let old = dir.join(earlier.package_path());
         if let Err(err) = fs::remove_file(&old)
             && err.kind() != std::io::ErrorKind::NotFound
@@ -256,15 +310,40 @@ pub(crate) fn add(
             )));
         }
     }
-    println!(
-        "listed {} {} as {} (serial {}, expires {})",
-        entry.id,
-        entry.version,
-        entry.package_path(),
-        index.serial,
-        index::format_time(index.expires)
-    );
-    println!("Commit and push the marketplace to publish it.");
+    match index.packages {
+        Packages::Tree => {
+            println!(
+                "listed {} {} as {} (serial {}, expires {})",
+                entry.id,
+                entry.version,
+                entry.package_path(),
+                index.serial,
+                index::format_time(index.expires)
+            );
+            println!("Commit and push the marketplace to publish it.");
+        }
+        Packages::GithubReleases => {
+            let tag = index::release_tag(&entry.id, &entry.version);
+            println!(
+                "listed {} {} (serial {}, expires {}); its package is {}",
+                entry.id,
+                entry.version,
+                index.serial,
+                index::format_time(index.expires),
+                target.display()
+            );
+            println!(
+                "Attach it to a release tagged {tag} of the marketplace's repository, for \
+                 example: gh release create {tag} {}",
+                target.display()
+            );
+            println!(
+                "Then commit and push the index, and check the result with marketmaker \
+                 check {} --remote <the marketplace's URL>.",
+                dir.display()
+            );
+        }
+    }
     Ok(())
 }
 
@@ -307,8 +386,19 @@ pub(crate) fn sign(
 
 /// `marketmaker check`: the index's signature (with the key `fingerprint` names,
 /// when given), the index, its expiry, and every package against its entry; files in
-/// the packages directory that the index does not list are problems too.
-pub(crate) fn check(dir: &Path, fingerprint: Option<&str>) -> Result<(), Failure> {
+/// the packages directory that the index does not list are problems too. Packages in
+/// GitHub releases are not in the checkout: with `remote` (the marketplace's URL, as
+/// users add it) every listed package is downloaded through `fetch` from the address
+/// the browser derives, and checked the same way.
+pub(crate) fn check(
+    dir: &Path,
+    fingerprint: Option<&str>,
+    remote: Option<&str>,
+    fetch: &dyn Fetch,
+) -> Result<(), Failure> {
+    let base = remote
+        .map(|url| index::base_url(url).map_err(|why| Failure::Failed(why.to_string())))
+        .transpose()?;
     let (bytes, signature) = read_index(dir)?;
     let parsed =
         index::parse(&bytes).map_err(|why| format!("{}: {why}", dir.join(INDEX_FILE).display()))?;
@@ -324,6 +414,9 @@ pub(crate) fn check(dir: &Path, fingerprint: Option<&str>) -> Result<(), Failure
         problems.push(why.to_string());
     }
     problems.extend(problems_with_packages(dir, &index));
+    if let Some(base) = &base {
+        problems.extend(remote_problems(base, &index, fetch));
+    }
     if !problems.is_empty() {
         return Err(Failure::Failed(format!(
             "the marketplace in {} has problems:\n  {}",
@@ -339,19 +432,56 @@ pub(crate) fn check(dir: &Path, fingerprint: Option<&str>) -> Result<(), Failure
         index.key.fingerprint(),
         index::format_time(index.expires)
     );
+    match (index.packages, &base) {
+        (Packages::GithubReleases, None) => println!(
+            "The packages are in GitHub releases and were not checked; add --remote \
+             <the marketplace's URL> to download and check them."
+        ),
+        (_, Some(base)) => println!(
+            "Downloaded and checked {} package(s) from {}.",
+            index.plugins.len(),
+            index::origin_of(base)
+        ),
+        (Packages::Tree, None) => {}
+    }
     Ok(())
 }
 
-/// Every listed package checked against its entry, and every unlisted file in the
-/// packages directory, as messages.
-fn problems_with_packages(dir: &Path, index: &Index) -> Vec<String> {
+/// Every listed package downloaded from the address the browser derives for it in the
+/// marketplace at `base`, and checked against its entry, as messages.
+fn remote_problems(base: &str, index: &Index, fetch: &dyn Fetch) -> Vec<String> {
     let mut problems = Vec::new();
     for entry in &index.plugins {
+        let result = index
+            .package_url(base, entry)
+            .map_err(|why| why.to_string())
+            .and_then(|url| {
+                let bytes = download(fetch, &url, MAX_PACKAGE as u64)?;
+                check_bytes(entry, &bytes, &url)
+            });
+        if let Err(why) = result {
+            problems.push(format!("{} {}: {why}", entry.id, entry.version));
+        }
+    }
+    problems
+}
+
+/// Every listed package in the tree checked against its entry, and every unlisted file
+/// in the packages directory, as messages. With packages in GitHub releases, any file
+/// there is unlisted.
+fn problems_with_packages(dir: &Path, index: &Index) -> Vec<String> {
+    let mut problems = Vec::new();
+    let in_tree = index.packages == Packages::Tree;
+    for entry in index.plugins.iter().filter(|_| in_tree) {
         if let Err(why) = check_listed(dir, entry) {
             problems.push(format!("{} {}: {why}", entry.id, entry.version));
         }
     }
-    let listed: Vec<String> = index.plugins.iter().map(Entry::package_path).collect();
+    let listed: Vec<String> = if in_tree {
+        index.plugins.iter().map(Entry::package_path).collect()
+    } else {
+        Vec::new()
+    };
     match unlisted(dir, &listed) {
         Ok(extra) => problems.extend(
             extra
@@ -371,21 +501,24 @@ fn check_listed(dir: &Path, entry: &Entry) -> Result<(), String> {
         return Err(format!("{} is not a regular file", path.display()));
     }
     let bytes = read_bounded(&path, MAX_PACKAGE)?;
+    check_bytes(entry, &bytes, &path.display().to_string())
+}
+
+/// Checks the package `bytes` (named `shown` in messages) against `entry`: its size
+/// and SHA-256 first, as the browser checks a download before reading anything else of
+/// it, then the package itself and what the entry says about it.
+fn check_bytes(entry: &Entry, bytes: &[u8], shown: &str) -> Result<(), String> {
     if bytes.len() as u64 != entry.size {
         return Err(format!(
-            "{} is {} bytes, the index says {}",
-            path.display(),
+            "{shown} is {} bytes, the index says {}",
             bytes.len(),
             entry.size
         ));
     }
-    if <[u8; 32]>::from(Sha256::digest(&bytes)) != entry.sha256 {
-        return Err(format!(
-            "{} does not have the SHA-256 the index gives",
-            path.display()
-        ));
+    if <[u8; 32]>::from(Sha256::digest(bytes)) != entry.sha256 {
+        return Err(format!("{shown} does not have the SHA-256 the index gives"));
     }
-    let (package, manifest) = checked_package(&bytes)?;
+    let (package, manifest) = checked_package(bytes)?;
     if manifest.id != entry.id || manifest.version != entry.version {
         return Err(format!(
             "the package is {} {}",
@@ -443,4 +576,169 @@ fn unlisted(dir: &Path, listed: &[String]) -> Result<Vec<String>, String> {
     }
     extra.sort();
     Ok(extra)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::remote::Answer;
+    use package::key::SigningKey;
+    use std::collections::HashMap;
+
+    const MANIFEST: &str = r#"{
+  "manifest_version": 1,
+  "id": "org.example.weather",
+  "name": "Weather",
+  "version": "1.2.0",
+  "api": 1,
+  "description": "Current weather.",
+  "publisher": { "name": "Example Org" },
+  "icon": "icon.png"
+}"#;
+
+    const BASE: &str = "https://raw.githubusercontent.com/example/market/HEAD/";
+    const RELEASE: &str = "https://github.com/example/market/releases/download/org.example.weather-1.2.0/org.example.weather-1.2.0.nlplugin";
+    const ASSET: &str = "https://release-assets.githubusercontent.com/a/1?sig=s";
+
+    /// A package signed by the publisher key of seed 2.
+    fn signed_package() -> Vec<u8> {
+        let files: [(&str, &[u8]); 2] =
+            [("plugin.json", MANIFEST.as_bytes()), ("icon.png", b"PNG")];
+        let unsigned = container::write(&files).unwrap();
+        container::sign(&unsigned, &SigningKey::from_seed(&[2; 32])).unwrap()
+    }
+
+    fn index_listing(bytes: &[u8]) -> Index {
+        Index {
+            name: "Example plugins".to_string(),
+            key: SigningKey::from_seed(&[1; 32]).public_key(),
+            serial: 1,
+            packages: Packages::GithubReleases,
+            generated: 1_796_292_000,
+            expires: 1_796_292_000 + 86_400,
+            plugins: vec![Entry {
+                id: "org.example.weather".to_string(),
+                name: "Weather".to_string(),
+                description: "Current weather.".to_string(),
+                publisher: "Example Org".to_string(),
+                key: SigningKey::from_seed(&[2; 32]).public_key(),
+                version: package::version::Version::parse("1.2.0").unwrap(),
+                sha256: Sha256::digest(bytes).into(),
+                size: bytes.len() as u64,
+            }],
+        }
+    }
+
+    /// GitHub as the browser sees it: the release download redirects to the asset.
+    struct GitHub(HashMap<&'static str, Answer>);
+
+    impl Fetch for GitHub {
+        fn get(&self, url: &str, _max: u64) -> Result<Answer, String> {
+            let answer = self
+                .0
+                .get(url)
+                .ok_or_else(|| format!("no route to {url}"))?;
+            Ok(Answer {
+                status: answer.status,
+                location: answer.location.clone(),
+                body: answer.body.clone(),
+            })
+        }
+        fn allows_http(&self) -> bool {
+            false
+        }
+    }
+
+    fn github(asset: Answer) -> GitHub {
+        GitHub(HashMap::from([
+            (
+                RELEASE,
+                Answer {
+                    status: 302,
+                    location: Some(ASSET.to_string()),
+                    body: Vec::new(),
+                },
+            ),
+            (ASSET, asset),
+        ]))
+    }
+
+    fn ok_answer(body: Vec<u8>) -> Answer {
+        Answer {
+            status: 200,
+            location: None,
+            body,
+        }
+    }
+
+    #[test]
+    fn a_package_attached_to_its_release_passes_the_remote_check() {
+        let bytes = signed_package();
+        let index = index_listing(&bytes);
+        assert_eq!(
+            remote_problems(BASE, &index, &github(ok_answer(bytes))),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn the_remote_check_reports_a_changed_missing_or_other_package() {
+        let bytes = signed_package();
+        let index = index_listing(&bytes);
+        let mut changed = bytes.clone();
+        let last = changed.len() - 1;
+        changed[last] ^= 1;
+        let problems = remote_problems(BASE, &index, &github(ok_answer(changed)));
+        assert_eq!(problems.len(), 1);
+        assert!(
+            problems[0].contains("does not have the SHA-256"),
+            "{problems:?}"
+        );
+
+        let missing = Answer {
+            status: 404,
+            location: None,
+            body: Vec::new(),
+        };
+        let problems = remote_problems(BASE, &index, &github(missing));
+        assert_eq!(
+            problems,
+            vec!["org.example.weather 1.2.0: https://release-assets.githubusercontent.com answers HTTP 404".to_string()]
+        );
+
+        let shorter = remote_problems(BASE, &index, &github(ok_answer(bytes[..10].to_vec())));
+        assert!(shorter[0].contains("is 10 bytes"), "{shorter:?}");
+    }
+
+    #[test]
+    fn releases_need_a_github_repository_as_the_marketplace_url() {
+        let bytes = signed_package();
+        let index = index_listing(&bytes);
+        let problems = remote_problems(
+            "https://plugins.example.org/",
+            &index,
+            &github(ok_answer(bytes)),
+        );
+        assert_eq!(problems.len(), 1);
+        assert!(
+            problems[0].contains("not a GitHub repository"),
+            "{problems:?}"
+        );
+    }
+
+    #[test]
+    fn packages_names_tree_and_github_releases_only() {
+        assert_eq!(packages(None).ok(), Some(Packages::Tree));
+        assert_eq!(packages(Some("tree")).ok(), Some(Packages::Tree));
+        assert_eq!(
+            packages(Some("github-releases")).ok(),
+            Some(Packages::GithubReleases)
+        );
+        for bad in ["", "Tree", "releases", "github_releases", "git"] {
+            assert!(
+                matches!(packages(Some(bad)), Err(Failure::Usage(_))),
+                "{bad}"
+            );
+        }
+    }
 }

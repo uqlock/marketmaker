@@ -18,6 +18,8 @@ getrandom.workspace = true
 # SHA-256 of packages listed in a marketplace's index, as the browser checks them.
 sha2.workspace = true
 zeroize.workspace = true
+# Downloads for `check --remote`, with no redirect followed unchecked.
+ureq.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true

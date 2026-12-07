@@ -534,8 +534,185 @@ fn marketplace_command_line_mistakes_are_usage_errors() {
         &["sign", "m"],
         &["check"],
         &["check", "m", "--key", "k"],
+        &["check", "m", "--remote"],
+        &[
+            "init",
+            "m",
+            "--name",
+            "n",
+            "--key",
+            "k",
+            "--packages",
+            "lfs",
+        ],
+        &[
+            "init",
+            "m",
+            "--name",
+            "n",
+            "--key",
+            "k",
+            "--packages",
+            "Tree",
+        ],
+        &["add", "m", "p", "--key", "k", "--upload"],
     ] {
         let error = failed(marketmaker(&dir, args), 2);
         assert!(error.contains("usage:"), "{args:?}: {error}");
+    }
+}
+
+#[test]
+fn a_marketplace_with_packages_in_releases_leaves_them_for_upload() {
+    let dir = Scratch::new("market-releases");
+    new_key(&dir, "market.key");
+    new_key(&dir, "publisher.key");
+    ok(marketplace(
+        &dir,
+        &[
+            "init",
+            "market",
+            "--name",
+            "Example plugins",
+            "--key",
+            "market.key",
+            "--packages",
+            "github-releases",
+        ],
+    ));
+    let raw = fs::read_to_string(dir.path("market/index.json")).unwrap();
+    assert!(
+        raw.starts_with("{\n  \"format\": 2,\n  \"packages\": \"github-releases\",\n"),
+        "{raw}"
+    );
+    assert_eq!(
+        index_of(&dir).packages,
+        package::index::Packages::GithubReleases
+    );
+    assert_eq!(
+        fs::read_to_string(dir.path("market/.gitignore")).unwrap(),
+        "# Packages waiting to be attached to their releases.\n/upload/\n"
+    );
+    let readme = fs::read_to_string(dir.path("market/README.md")).unwrap();
+    assert!(
+        readme.contains("attached to this repository's releases"),
+        "{readme}"
+    );
+
+    let first = signed_package(&dir, "1.2.0", "publisher.key");
+    let out = ok(marketplace(
+        &dir,
+        &["add", "market", &first, "--key", "market.key"],
+    ));
+    let tag = format!("{WEATHER}-1.2.0");
+    assert!(out.contains(&format!("gh release create {tag} ")), "{out}");
+    let uploaded = dir.path(&format!("market/upload/{tag}/{WEATHER}-1.2.0.nlplugin"));
+    assert_eq!(
+        fs::read(&uploaded).unwrap(),
+        fs::read(dir.path(&first)).unwrap()
+    );
+    assert!(!dir.path("market/packages").exists());
+    let entry = index_of(&dir).entry(WEATHER).unwrap().clone();
+    assert_eq!(entry.version.to_string(), "1.2.0");
+
+    // A local check cannot see the releases and says so; packages in the tree are a
+    // problem, since the index does not list them there.
+    let out = ok(check_market(&dir));
+    assert!(out.contains("were not checked; add --remote"), "{out}");
+    dir.write(
+        &format!("market/packages/{WEATHER}/{WEATHER}-1.2.0.nlplugin"),
+        b"stray",
+    );
+    let error = failed(check_market(&dir), 1);
+    assert!(error.contains("is not listed in the index"), "{error}");
+    fs::remove_dir_all(dir.path("market/packages")).unwrap();
+
+    // A newer version goes to its own tag, in the directory --upload names; the
+    // earlier one is left alone, as its release is.
+    let second = signed_package(&dir, "1.3.0", "publisher.key");
+    ok(marketplace(
+        &dir,
+        &[
+            "add",
+            "market",
+            &second,
+            "--key",
+            "market.key",
+            "--upload",
+            "elsewhere",
+        ],
+    ));
+    assert!(
+        dir.path(&format!(
+            "elsewhere/{WEATHER}-1.3.0/{WEATHER}-1.3.0.nlplugin"
+        ))
+        .is_file()
+    );
+    assert!(uploaded.is_file());
+    assert_eq!(
+        index_of(&dir).entry(WEATHER).unwrap().version.to_string(),
+        "1.3.0"
+    );
+    ok(check_market(&dir));
+}
+
+#[test]
+fn upload_is_refused_for_packages_in_the_tree() {
+    let dir = Scratch::new("market-upload-tree");
+    new_key(&dir, "market.key");
+    new_key(&dir, "publisher.key");
+    ok(marketplace(
+        &dir,
+        &[
+            "init",
+            "market",
+            "--name",
+            "Example plugins",
+            "--key",
+            "market.key",
+        ],
+    ));
+    let first = signed_package(&dir, "1.2.0", "publisher.key");
+    let error = failed(
+        marketplace(
+            &dir,
+            &[
+                "add",
+                "market",
+                &first,
+                "--key",
+                "market.key",
+                "--upload",
+                "u",
+            ],
+        ),
+        2,
+    );
+    assert!(error.contains("--upload is only for"), "{error}");
+    assert!(index_of(&dir).plugins.is_empty());
+}
+
+#[test]
+fn the_remote_check_needs_a_marketplace_url_the_browser_accepts() {
+    let dir = Scratch::new("market-remote-url");
+    new_key(&dir, "market.key");
+    ok(marketplace(
+        &dir,
+        &[
+            "init",
+            "market",
+            "--name",
+            "Example plugins",
+            "--key",
+            "market.key",
+        ],
+    ));
+    for url in [
+        "http://example.org/",
+        "ftp://example.org/",
+        "https://user@example.org/",
+    ] {
+        let error = failed(marketmaker(&dir, &["check", "market", "--remote", url]), 1);
+        assert!(error.contains("the marketplace URL"), "{url}: {error}");
     }
 }

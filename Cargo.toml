@@ -27,7 +27,7 @@ dbg_macro = "warn"
 [workspace.dependencies]
 # Package format, marketplace indexes, signing and key files: the code the browser
 # verifies what this tool writes with.
-package = { git = "https://github.com/uqlock/commons", tag = "v0.1.0" }
+package = { git = "https://github.com/uqlock/commons", tag = "v0.2.0" }
 # Marketplace keys, salts and nonces from the operating system's CSPRNG.
 getrandom = "0.4.3"
 # SHA-256 of the packages an index lists, as the browser checks them; the SHA-2
@@ -38,6 +38,10 @@ zeroize = "1.9.2"
 # Terminal attributes (`tcgetattr`, `tcsetattr`) so `marketmaker` reads passphrases
 # without echoing them.
 libc = "0.2.191"
+# `check --remote`: downloads a marketplace's packages over HTTPS as the browser does,
+# following redirects itself (GitHub release assets). The blocking client with rustls
+# the browser already uses (ureq 3.5.2 in its lockfile); maintained, MIT OR Apache-2.0.
+ureq = "3.5.2"
 
 
 [profile.dev.package.argon2]

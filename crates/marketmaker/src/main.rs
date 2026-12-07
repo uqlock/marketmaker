@@ -8,6 +8,7 @@
 
 mod marketplace;
 mod passphrase;
+mod remote;
 mod unchecked;
 
 use package::key::{PublicKey, SEED_LEN, SigningKey};
@@ -25,16 +26,21 @@ usage:
   marketmaker key new <key-file> [--passphrase-file <file>]
   marketmaker key show <key-file>
   marketmaker init <dir> --name <name> --key <key-file> [--days <n>]
-                   [--passphrase-file <file>]
+                   [--packages tree|github-releases] [--passphrase-file <file>]
   marketmaker add <dir> <package-file> --key <key-file> [--days <n>]
-                  [--passphrase-file <file>]
+                  [--upload <dir>] [--passphrase-file <file>]
   marketmaker sign <dir> --key <key-file> [--days <n>] [--passphrase-file <file>]
-  marketmaker check <dir> [--fingerprint <fingerprint>]
+  marketmaker check <dir> [--fingerprint <fingerprint>] [--remote <url>]
 
 A passphrase file holds the passphrase, optionally followed by one line break. Without
 one, the passphrase is asked for on the terminal. A marketplace's index is signed with
 its own key (made with `key new`) and is valid for --days days (default 90, at most
-180) after signing.";
+180) after signing.
+
+--packages github-releases keeps the packages out of the repository, attached to its
+GitHub releases (tag <id>-<version>); `add` then leaves each package in --upload
+(default <dir>/upload) for you to attach, and `check --remote <url>` downloads every
+listed package from where the browser will, with <url> as users add the marketplace.";
 
 /// How a command failed.
 enum Failure {
@@ -89,22 +95,38 @@ fn run(args: &[String]) -> Result<(), Failure> {
             key_show(Path::new(&args.positional[0]))
         }
         ["init", rest @ ..] => {
-            let args = Args::parse(rest, &["--name", "--key", "--days", "--passphrase-file"], 1)?;
+            let args = Args::parse(
+                rest,
+                &[
+                    "--name",
+                    "--key",
+                    "--days",
+                    "--packages",
+                    "--passphrase-file",
+                ],
+                1,
+            )?;
             marketplace::init(
                 Path::new(&args.positional[0]),
                 args.value("--name").ok_or_else(|| missing("--name"))?,
                 &args.required("--key")?,
                 marketplace::days(args.value("--days"))?,
+                marketplace::packages(args.value("--packages"))?,
                 args.path("--passphrase-file"),
             )
         }
         ["add", rest @ ..] => {
-            let args = Args::parse(rest, &["--key", "--days", "--passphrase-file"], 2)?;
+            let args = Args::parse(
+                rest,
+                &["--key", "--days", "--upload", "--passphrase-file"],
+                2,
+            )?;
             marketplace::add(
                 Path::new(&args.positional[0]),
                 Path::new(&args.positional[1]),
                 &args.required("--key")?,
                 marketplace::days(args.value("--days"))?,
+                args.path("--upload"),
                 args.path("--passphrase-file"),
             )
         }
@@ -118,8 +140,13 @@ fn run(args: &[String]) -> Result<(), Failure> {
             )
         }
         ["check", rest @ ..] => {
-            let args = Args::parse(rest, &["--fingerprint"], 1)?;
-            marketplace::check(Path::new(&args.positional[0]), args.value("--fingerprint"))
+            let args = Args::parse(rest, &["--fingerprint", "--remote"], 1)?;
+            marketplace::check(
+                Path::new(&args.positional[0]),
+                args.value("--fingerprint"),
+                args.value("--remote"),
+                &remote::Http::new(false),
+            )
         }
         [] => Err(Failure::Usage("no command".to_string())),
         [command, ..] => Err(Failure::Usage(format!("unknown command {command:?}"))),

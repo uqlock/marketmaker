@@ -4,13 +4,15 @@ The tool of plugin marketplace maintainers for the Nyzuri browser
 ([uqlock/browser](https://github.com/uqlock/browser)). A marketplace is a directory under
 version control (usually a Git repository) holding `index.json`, its signature by the
 marketplace's key, and the signed plugin packages it lists, served as plain files from a
-base URL. Users add a marketplace in the browser with its URL and its key's fingerprint.
+base URL; a marketplace on GitHub may keep its packages in the repository's releases
+instead. Users add a marketplace in the browser with its URL and its key's fingerprint.
 
 `marketmaker` makes and shows marketplace keys, writes and signs the index, lists signed
 packages in it, and checks a checkout the way the browser checks what it downloads. Every
 format, signature and check comes from the `package` crate of
 [uqlock/commons](https://github.com/uqlock/commons), the same code the browser uses.
-Nothing here talks to a network or a Git server: committing and pushing is yours.
+Only `check --remote` talks to a network, to download the listed packages as the
+browser would; committing, pushing and making releases is yours.
 
 Plugin authors build, pack and sign packages with
 [devkit](https://github.com/uqlock/devkit).
@@ -49,7 +51,30 @@ with `--passphrase-file`, or typed at the terminal without echo.
 The browser pins a marketplace's key: keep the key file and its passphrase safe, since
 after a key change users must remove the marketplace and add it again with the new
 fingerprint. The format and the browser's checks are described in the browser's
-`docs/plugins/marketplaces.md` and ADR 0039.
+`docs/plugins/marketplaces.md`, ADR 0039 and ADR 0076.
+
+### Packages in GitHub releases
+
+A marketplace on GitHub can keep its packages out of the repository, each attached to a
+release tagged `<id>-<version>` of that same repository (ADR 0076). GitHub then counts
+each package's downloads, and old versions do not grow the repository. The browser
+derives each package's address from the marketplace's URL, so the index cannot point
+anywhere else.
+
+```sh
+marketmaker init market --name "Example plugins" --key market.key --packages github-releases
+marketmaker add market org.example.hello-0.1.0.nlplugin --key market.key
+gh release create org.example.hello-0.1.0 market/upload/org.example.hello-0.1.0/org.example.hello-0.1.0.nlplugin
+git -C market add index.json index.json.sig && git -C market commit -m "add org.example.hello 0.1.0" && git -C market push
+marketmaker check market --remote https://github.com/<owner>/<repo>
+```
+
+`add` leaves the package in `upload/` (Git ignores it; `--upload <dir>` puts it
+elsewhere) and never uploads it. Attach it before pushing the index, or browsers fail to
+install the new version until you do. `check --remote` downloads every listed package
+from the address the browser will use, following GitHub's redirect to its asset host
+under the browser's rules, and checks it against the index; run it in CI after each
+push.
 
 ## Build and test
 

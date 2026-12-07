@@ -39,11 +39,6 @@ zeroize = "1.9.2"
 # without echoing them.
 libc = "0.2.191"
 
-# BEGIN LOCAL VERIFICATION ONLY: delete this section once uqlock/commons v0.1.0 is
-# published. It resolves the commons dependencies to a local checkout.
-[patch."https://github.com/uqlock/commons"]
-package = { path = "/home/redactado/Workspace/ideas/uqlock/commons/crates/package" }
-# END LOCAL VERIFICATION ONLY
 
 [profile.dev.package.argon2]
 # Every `key new`, `init`, `add` and `sign` seals or opens a key file with Argon2id at

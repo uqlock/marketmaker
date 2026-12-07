@@ -251,6 +251,7 @@ checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 [[package]]
 name = "package"
 version = "0.1.0"
+source = "git+https://github.com/uqlock/commons?tag=v0.1.0#f8691cd08032206aa8d70394b7f4e954f667d967"
 dependencies = [
  "argon2",
  "chacha20poly1305",

@@ -1,0 +1,67 @@
+[workspace]
+resolver = "3"
+members = ["crates/marketmaker"]
+
+[workspace.package]
+edition = "2024"
+publish = false
+
+[workspace.lints.clippy]
+# Lints that enforce the project's error and `unsafe` rules. They are warnings, which the
+# `-D warnings` used locally and in CI turns into errors. Member crates opt in with
+# `[lints] workspace = true`.
+#
+# Production code returns errors instead of panicking. Tests may unwrap: clippy.toml
+# allows it inside `#[test]` functions and `#[cfg(test)]` modules. A documented
+# invariant that cannot fail states why with
+# `#[expect(clippy::expect_used, reason = "...")]`.
+unwrap_used = "warn"
+expect_used = "warn"
+panic = "warn"
+# Every `unsafe` block states the invariants that make it sound in a `// SAFETY:` comment.
+undocumented_unsafe_blocks = "warn"
+# Debugging output must not reach a commit; output goes through `println!` and
+# `eprintln!` with an `error:` prefix.
+dbg_macro = "warn"
+
+[workspace.dependencies]
+# Package format, marketplace indexes, signing and key files: the code the browser
+# verifies what this tool writes with.
+package = { git = "https://github.com/uqlock/commons", tag = "v0.1.0" }
+# Marketplace keys, salts and nonces from the operating system's CSPRNG.
+getrandom = "0.4.3"
+# SHA-256 of the packages an index lists, as the browser checks them; the SHA-2
+# implementation `package` already uses.
+sha2 = { version = "0.11.3", default-features = false }
+# Zeroing of passphrases and key material.
+zeroize = "1.9.2"
+# Terminal attributes (`tcgetattr`, `tcsetattr`) so `marketmaker` reads passphrases
+# without echoing them.
+libc = "0.2.191"
+
+# BEGIN LOCAL VERIFICATION ONLY: delete this section once uqlock/commons v0.1.0 is
+# published. It resolves the commons dependencies to a local checkout.
+[patch."https://github.com/uqlock/commons"]
+package = { path = "/home/redactado/Workspace/ideas/uqlock/commons/crates/package" }
+# END LOCAL VERIFICATION ONLY
+
+[profile.dev.package.argon2]
+# Every `key new`, `init`, `add` and `sign` seals or opens a key file with Argon2id at
+# production costs; unoptimized that takes many seconds, which makes the tests and
+# debug builds unusably slow.
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+
+[profile.dev.package.blake2]
+# Argon2's inner hash, see above.
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+
+[profile.dev.package.curve25519-dalek]
+# Ed25519 signs and verifies indexes and every listed package; unoptimized, one
+# signature check takes milliseconds.
+opt-level = 3
+debug-assertions = false
+overflow-checks = false

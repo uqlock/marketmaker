@@ -8,6 +8,7 @@
 //! writes files, asks for passphrases and draws randomness from the operating system.
 
 mod marketplace;
+mod media;
 mod passphrase;
 mod registry;
 mod remote;
@@ -32,8 +33,11 @@ usage:
   marketmaker init <dir> --name <name> --key <key-file> [--days <n>]
                    [--packages tree|github-releases] [--passphrase-file <file>]
   marketmaker add <dir> <package-file> --key <key-file> [--days <n>]
-                  [--upload <dir>] [--passphrase-file <file>]
+                  [--upload <dir>] [--media <listing-file>] [--passphrase-file <file>]
   marketmaker sign <dir> --key <key-file> [--days <n>] [--passphrase-file <file>]
+  marketmaker media set <dir> <plugin-id> --media <listing-file> --key <key-file>
+                        [--upload <dir>] [--passphrase-file <file>]
+  marketmaker media remove <dir> <plugin-id> --key <key-file> [--passphrase-file <file>]
   marketmaker check <dir> [--fingerprint <fingerprint>] [--remote <url>]
   marketmaker submission check --base <dir> --head <dir> --submitter <github-user>
                                --remote <url> [--fingerprint <fingerprint>]
@@ -50,6 +54,18 @@ its own key (made with `key new`) and is valid for --days days (default 90, at m
 GitHub releases (tag <id>-<version>); `add` then leaves each package in --upload
 (default <dir>/upload) for you to attach, and `check --remote <url>` downloads every
 listed package from where the browser will, with <url> as users add the marketplace.
+
+A listing file (--media) names a plugin's cover and screenshots, which are signed in
+media.json beside the index and put beside the package (in the tree, or in --upload
+for its release):
+
+  cover = \"cover.webp\"            # PNG, JPEG or WebP, exactly 16:9, 960 to 3840 wide, 1 MiB
+  [[screenshots]]                 # up to 6: landscape up to 21:9, 2 MiB each
+  file = \"screenshots/1.webp\"
+  caption = \"What the screenshot shows\"
+
+`add` without --media drops the earlier version's media; `media set` changes those of
+the listed version without changing the index.
 
 `submission check` checks a pull request to a marketplace that takes submissions
 (publishers/<fingerprint>.toml, plugins/<id>.toml): <base> is its base branch, <head>
@@ -132,7 +148,13 @@ fn run(args: &[String]) -> Result<(), Failure> {
         ["add", rest @ ..] => {
             let args = Args::parse(
                 rest,
-                &["--key", "--days", "--upload", "--passphrase-file"],
+                &[
+                    "--key",
+                    "--days",
+                    "--upload",
+                    "--media",
+                    "--passphrase-file",
+                ],
                 2,
             )?;
             marketplace::add(
@@ -141,6 +163,7 @@ fn run(args: &[String]) -> Result<(), Failure> {
                 &args.required("--key")?,
                 marketplace::days(args.value("--days"))?,
                 args.path("--upload"),
+                args.path("--media"),
                 args.path("--passphrase-file"),
             )
         }
@@ -150,6 +173,30 @@ fn run(args: &[String]) -> Result<(), Failure> {
                 Path::new(&args.positional[0]),
                 &args.required("--key")?,
                 marketplace::days(args.value("--days"))?,
+                args.path("--passphrase-file"),
+            )
+        }
+        ["media", "set", rest @ ..] => {
+            let args = Args::parse(
+                rest,
+                &["--media", "--key", "--upload", "--passphrase-file"],
+                2,
+            )?;
+            marketplace::media_set(
+                Path::new(&args.positional[0]),
+                &args.positional[1],
+                &args.required("--media")?,
+                &args.required("--key")?,
+                args.path("--upload"),
+                args.path("--passphrase-file"),
+            )
+        }
+        ["media", "remove", rest @ ..] => {
+            let args = Args::parse(rest, &["--key", "--passphrase-file"], 2)?;
+            marketplace::media_remove(
+                Path::new(&args.positional[0]),
+                &args.positional[1],
+                &args.required("--key")?,
                 args.path("--passphrase-file"),
             )
         }

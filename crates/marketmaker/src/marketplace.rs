@@ -13,6 +13,7 @@
 //! addresses the browser derives (`remote`); committing, pushing and making releases
 //! is the maintainer's.
 
+use crate::media::{self as listing_media, files_of, read_listing, read_media};
 use crate::remote::{Fetch, download};
 use crate::unchecked::{Unchecked, parse as parse_manifest};
 use crate::{Failure, open_key, read_bounded, read_key_file, write_replacing};
@@ -22,6 +23,7 @@ use package::index::{
 };
 use package::key::{PublicKey, SIGNATURE_LEN};
 use package::keyfile;
+use package::media::{self, Media};
 use package::rotation::accept_key;
 use sha2::{Digest, Sha256};
 use std::fs;
@@ -208,20 +210,9 @@ pub(crate) fn checked_package(
     Ok((package, manifest))
 }
 
-/// `marketmaker add`: lists the signed package at `package_path` in the
-/// marketplace in `dir`, replacing the plugin's earlier version, and signs the index.
-/// With packages in the tree, the package is copied to its path and the earlier one
-/// removed; with packages in GitHub releases, it is copied to `<upload>/<tag>/<file>`
-/// (`upload` defaults to `dir`'s [`UPLOAD_DIR`]) for the maintainer to attach to the
-/// release of that tag.
-pub(crate) fn add(
-    dir: &Path,
-    package_path: &Path,
-    key_path: &Path,
-    days: i64,
-    upload: Option<&Path>,
-    passphrase_file: Option<&Path>,
-) -> Result<(), Failure> {
+/// The index of the marketplace in `dir`, verified with the key of the key file at
+/// `key_path`, which must be the marketplace's; and that key.
+fn open_own_index(dir: &Path, key_path: &Path) -> Result<(Index, PublicKey), Failure> {
     let key = public_key(key_path)?;
     let (bytes, signature) = read_index(dir)?;
     let listed =
@@ -233,18 +224,61 @@ pub(crate) fn add(
             listed.key.fingerprint()
         )));
     }
-    let mut index = index::open(&bytes, &signature, Pin::Key(&key)).map_err(|why| {
+    let index = index::open(&bytes, &signature, Pin::Key(&key)).map_err(|why| {
         format!(
             "{}: {why}; if it was edited by hand, sign it again with marketmaker sign",
             dir.join(INDEX_FILE).display()
         )
     })?;
+    Ok((index, key))
+}
+
+/// `media` with its serial raised, or a refusal at the highest serial.
+fn raise_serial(mut media: Media) -> Result<Media, String> {
+    if media.serial >= index::MAX_SERIAL {
+        return Err("the media file's serial cannot be raised any further".to_string());
+    }
+    media.serial += 1;
+    Ok(media)
+}
+
+/// Removes the files at `paths`; one already gone is no error.
+fn remove_files(paths: &[std::path::PathBuf]) -> Result<(), String> {
+    for path in paths {
+        if let Err(err) = fs::remove_file(path)
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(format!("cannot remove {}: {err}", path.display()));
+        }
+    }
+    Ok(())
+}
+
+/// `marketmaker add`: lists the signed package at `package_path` in the
+/// marketplace in `dir`, replacing the plugin's earlier version, and signs the index.
+/// With packages in the tree, the package is copied to its path and the earlier one
+/// removed; with packages in GitHub releases, it is copied to `<upload>/<tag>/<file>`
+/// (`upload` defaults to `dir`'s [`UPLOAD_DIR`]) for the maintainer to attach to the
+/// release of that tag. With `listing`, the cover and screenshots that file names are
+/// checked, put beside the package and signed in `media.json`; without it, media of
+/// the plugin's earlier version are dropped.
+pub(crate) fn add(
+    dir: &Path,
+    package_path: &Path,
+    key_path: &Path,
+    days: i64,
+    upload: Option<&Path>,
+    listing: Option<&Path>,
+    passphrase_file: Option<&Path>,
+) -> Result<(), Failure> {
+    let (mut index, key) = open_own_index(dir, key_path)?;
     if index.packages == Packages::Tree && upload.is_some() {
         return Err(Failure::Usage(
             "--upload is only for a marketplace whose packages are in GitHub releases".to_string(),
         ));
     }
     let package_bytes = read_bounded(package_path, MAX_PACKAGE)?;
+    let listing = listing.map(read_listing).transpose()?;
     let (package, manifest) = checked_package(&package_bytes)
         .map_err(|why| format!("{}: {why}", package_path.display()))?;
     let earlier = index.entry(&manifest.id).cloned();
@@ -287,30 +321,76 @@ pub(crate) fn add(
     index.serial += 1;
     index.generated = now()?;
     index.expires = index.generated + days * 86_400;
-    // The index is checked and signed before any file changes.
+    // The media follow the package: new ones from the listing, or none for this
+    // plugin, whose earlier media belong to the earlier version.
+    let old_media = read_media(dir, &key)?;
+    let earlier_media = old_media
+        .as_ref()
+        .and_then(|m| m.plugins.iter().find(|e| e.id == entry.id).cloned());
+    let (new_media, media_files) = match listing {
+        Some(listing) => {
+            let (media_entry, files) = listing_media::prepare(listing, &entry);
+            let mut media = old_media.unwrap_or(Media {
+                key,
+                serial: 0,
+                plugins: Vec::new(),
+            });
+            media.plugins.retain(|e| e.id != entry.id);
+            media.plugins.push(media_entry);
+            media.plugins.sort_by(|a, b| a.id.cmp(&b.id));
+            (Some(raise_serial(media)?), files)
+        }
+        None => match old_media {
+            Some(mut media) if earlier_media.is_some() => {
+                media.plugins.retain(|e| e.id != entry.id);
+                (Some(raise_serial(media)?), Vec::new())
+            }
+            _ => (None, Vec::new()),
+        },
+    };
+    let media_bytes = new_media
+        .as_ref()
+        .map(listing_media::to_checked_json)
+        .transpose()?;
+    // The index and the media are checked and signed before any file changes.
     let new_bytes = index.to_json();
     index::parse(&new_bytes).map_err(|why| format!("the new index is refused: {why}"))?;
     let signing = open_key(key_path, passphrase_file)?;
     let new_signature = index::sign(&new_bytes, &signing);
-    if let Some(parent) = target.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|err| format!("cannot create {}: {err}", parent.display()))?;
-    }
+    let media_signature = media_bytes.as_ref().map(|b| media::sign(b, &signing));
+    let beside = listing_media::target_dir(dir, index.packages, &entry, upload);
+    fs::create_dir_all(&beside)
+        .map_err(|err| format!("cannot create {}: {err}", beside.display()))?;
     write_replacing(&target, &package_bytes)?;
+    for (file, bytes) in &media_files {
+        write_replacing(&beside.join(file), bytes)?;
+    }
     write_replacing(&dir.join(INDEX_FILE), &new_bytes)?;
     write_replacing(&dir.join(SIGNATURE_FILE), &new_signature)?;
-    if let Some(earlier) = earlier.filter(|_| index.packages == Packages::Tree) {
-        let old = dir.join(earlier.package_path());
-        if let Err(err) = fs::remove_file(&old)
-            && err.kind() != std::io::ErrorKind::NotFound
-        {
-            return Err(Failure::Failed(format!(
-                "listed {} {} but cannot remove the earlier package {}: {err}",
-                entry.id,
-                entry.version,
-                old.display()
-            )));
+    if let (Some(bytes), Some(signature)) = (&media_bytes, &media_signature) {
+        write_replacing(&dir.join(media::MEDIA_FILE), bytes)?;
+        write_replacing(&dir.join(media::MEDIA_SIGNATURE_FILE), signature)?;
+    }
+    if index.packages == Packages::Tree
+        && let Some(earlier) = &earlier
+    {
+        let mut old = vec![dir.join(earlier.package_path())];
+        if let Some(earlier_media) = &earlier_media {
+            let directory = dir.join(PACKAGES_DIR).join(&earlier.id);
+            old.extend(
+                files_of(earlier_media)
+                    .into_iter()
+                    .map(|(file, _, _)| directory.join(file)),
+            );
         }
+        remove_files(&old)
+            .map_err(|why| format!("listed {} {} but {why}", entry.id, entry.version))?;
+    }
+    if earlier_media.is_some() && media_files.is_empty() {
+        println!(
+            "The earlier version's cover and screenshots were dropped; add new ones with \
+             --media, or later with marketmaker media set."
+        );
     }
     match index.packages {
         Packages::Tree => {
@@ -322,6 +402,16 @@ pub(crate) fn add(
                 index.serial,
                 index::format_time(index.expires)
             );
+            if !media_files.is_empty() {
+                println!(
+                    "with a cover and screenshots: {}",
+                    media_files
+                        .iter()
+                        .map(|(file, _)| format!("{PACKAGES_DIR}/{}/{file}", entry.id))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+            }
             println!("Commit and push the marketplace to publish it.");
         }
         Packages::GithubReleases => {
@@ -334,10 +424,17 @@ pub(crate) fn add(
                 index::format_time(index.expires),
                 target.display()
             );
+            let mut attach = vec![target.display().to_string()];
+            attach.extend(
+                media_files
+                    .iter()
+                    .map(|(file, _)| beside.join(file).display().to_string()),
+            );
             println!(
-                "Attach it to a release tagged {tag} of the marketplace's repository, for \
+                "Attach {} to a release tagged {tag} of the marketplace's repository, for \
                  example: gh release create {tag} {}",
-                target.display()
+                if attach.len() == 1 { "it" } else { "them" },
+                attach.join(" ")
             );
             println!(
                 "Then commit and push the index, and check the result with marketmaker \
@@ -361,7 +458,15 @@ pub(crate) fn sign(
     let bytes = read_bounded(&dir.join(INDEX_FILE), MAX_INDEX)?;
     let mut index =
         index::parse(&bytes).map_err(|why| format!("{}: {why}", dir.join(INDEX_FILE).display()))?;
-    let problems = problems_with_packages(dir, &index);
+    let mut problems = Vec::new();
+    let media = read_media(dir, &index.key).unwrap_or_else(|why| {
+        problems.push(why);
+        None
+    });
+    problems.extend(problems_with_packages(dir, &index, media.as_ref()));
+    if let Some(media) = &media {
+        problems.extend(listing_media::problems(dir, &index, media));
+    }
     if !problems.is_empty() {
         return Err(Failure::Failed(format!(
             "the marketplace is not signed, because:\n  {}",
@@ -384,6 +489,139 @@ pub(crate) fn sign(
         index::format_time(index.expires)
     );
     Ok(())
+}
+
+/// `marketmaker media set`: the cover and screenshots the listing file at `listing`
+/// names become those of the listed version of `id`, signed in `media.json`; the index
+/// does not change. The images go beside the package: in its directory of the tree,
+/// or in `<upload>/<tag>/` for the maintainer to attach to the package's release.
+pub(crate) fn media_set(
+    dir: &Path,
+    id: &str,
+    listing: &Path,
+    key_path: &Path,
+    upload: Option<&Path>,
+    passphrase_file: Option<&Path>,
+) -> Result<(), Failure> {
+    let (index, key) = open_own_index(dir, key_path)?;
+    if index.packages == Packages::Tree && upload.is_some() {
+        return Err(Failure::Usage(
+            "--upload is only for a marketplace whose packages are in GitHub releases".to_string(),
+        ));
+    }
+    let entry = listed_entry(&index, id)?;
+    let listing = read_listing(listing)?;
+    let old_media = read_media(dir, &key)?;
+    let earlier = old_media
+        .as_ref()
+        .and_then(|m| m.plugins.iter().find(|e| e.id == id).cloned());
+    let (media_entry, files) = listing_media::prepare(listing, entry);
+    let mut media = old_media.unwrap_or(Media {
+        key,
+        serial: 0,
+        plugins: Vec::new(),
+    });
+    media.plugins.retain(|e| e.id != id);
+    media.plugins.push(media_entry);
+    media.plugins.sort_by(|a, b| a.id.cmp(&b.id));
+    let media = raise_serial(media)?;
+    let bytes = listing_media::to_checked_json(&media)?;
+    let signing = open_key(key_path, passphrase_file)?;
+    let signature = media::sign(&bytes, &signing);
+    let beside = listing_media::target_dir(dir, index.packages, entry, upload);
+    fs::create_dir_all(&beside)
+        .map_err(|err| format!("cannot create {}: {err}", beside.display()))?;
+    for (file, contents) in &files {
+        write_replacing(&beside.join(file), contents)?;
+    }
+    write_replacing(&dir.join(media::MEDIA_FILE), &bytes)?;
+    write_replacing(&dir.join(media::MEDIA_SIGNATURE_FILE), &signature)?;
+    if index.packages == Packages::Tree
+        && let Some(earlier) = &earlier
+    {
+        let kept: Vec<&String> = files.iter().map(|(file, _)| file).collect();
+        let old: Vec<_> = files_of(earlier)
+            .into_iter()
+            .filter(|(file, _, _)| !kept.contains(&file))
+            .map(|(file, _, _)| beside.join(file))
+            .collect();
+        remove_files(&old).map_err(|why| format!("signed the media of {id} but {why}"))?;
+    }
+    let paths: Vec<String> = files
+        .iter()
+        .map(|(file, _)| beside.join(file).display().to_string())
+        .collect();
+    println!(
+        "signed the media of {id} {} (media serial {}): {}",
+        entry.version,
+        media.serial,
+        paths.join(", ")
+    );
+    match index.packages {
+        Packages::Tree => println!("Commit and push the marketplace to publish them."),
+        Packages::GithubReleases => {
+            let tag = index::release_tag(&entry.id, &entry.version);
+            println!(
+                "Attach them to the release {tag}, replacing earlier ones, for example: gh \
+                 release upload {tag} --clobber {}",
+                paths.join(" ")
+            );
+            println!(
+                "Then commit and push {} and {}.",
+                media::MEDIA_FILE,
+                media::MEDIA_SIGNATURE_FILE
+            );
+        }
+    }
+    Ok(())
+}
+
+/// `marketmaker media remove`: `id` shows no cover or screenshots any more; signs
+/// `media.json` without them. In the tree, their files are removed.
+pub(crate) fn media_remove(
+    dir: &Path,
+    id: &str,
+    key_path: &Path,
+    passphrase_file: Option<&Path>,
+) -> Result<(), Failure> {
+    let (index, key) = open_own_index(dir, key_path)?;
+    let mut media = read_media(dir, &key)?
+        .ok_or_else(|| format!("{} has no {}", dir.display(), media::MEDIA_FILE))?;
+    let Some(earlier) = media.plugins.iter().find(|e| e.id == id).cloned() else {
+        return Err(Failure::Failed(format!(
+            "{} lists no media for {id}",
+            media::MEDIA_FILE
+        )));
+    };
+    media.plugins.retain(|e| e.id != id);
+    let media = raise_serial(media)?;
+    let bytes = listing_media::to_checked_json(&media)?;
+    let signing = open_key(key_path, passphrase_file)?;
+    let signature = media::sign(&bytes, &signing);
+    write_replacing(&dir.join(media::MEDIA_FILE), &bytes)?;
+    write_replacing(&dir.join(media::MEDIA_SIGNATURE_FILE), &signature)?;
+    if index.packages == Packages::Tree {
+        let directory = dir.join(PACKAGES_DIR).join(id);
+        let old: Vec<_> = files_of(&earlier)
+            .into_iter()
+            .map(|(file, _, _)| directory.join(file))
+            .collect();
+        remove_files(&old).map_err(|why| format!("removed the media of {id} but {why}"))?;
+    }
+    println!(
+        "removed the media of {id} (media serial {}); commit and push {} and {}",
+        media.serial,
+        media::MEDIA_FILE,
+        media::MEDIA_SIGNATURE_FILE
+    );
+    Ok(())
+}
+
+/// The entry `index` lists for `id`.
+fn listed_entry<'a>(index: &'a Index, id: &str) -> Result<&'a Entry, Failure> {
+    index
+        .entry(id)
+        .ok_or_else(|| Failure::Failed(format!("{id} is not listed; list it with marketmaker add")))
 }
 
 /// `marketmaker check`: the index's signature (with the key `fingerprint` names,
@@ -415,9 +653,22 @@ pub(crate) fn check(
     if let Err(why) = index::check_fresh(&index, &sha256, None, now()?) {
         problems.push(why.to_string());
     }
-    problems.extend(problems_with_packages(dir, &index));
+    let media = read_media(dir, &index.key).unwrap_or_else(|why| {
+        problems.push(why);
+        None
+    });
+    problems.extend(problems_with_packages(dir, &index, media.as_ref()));
+    if let Some(media) = &media {
+        problems.extend(listing_media::problems(dir, &index, media));
+    }
+    let mut images_downloaded = 0;
     if let Some(base) = &base {
         problems.extend(remote_problems(base, &index, fetch));
+        if let Some(media) = &media {
+            let (more, checked) = listing_media::remote_problems(base, &index, media, fetch);
+            problems.extend(more);
+            images_downloaded = checked;
+        }
     }
     if !problems.is_empty() {
         return Err(Failure::Failed(format!(
@@ -434,6 +685,20 @@ pub(crate) fn check(
         index.key.fingerprint(),
         index::format_time(index.expires)
     );
+    if let Some(media) = &media {
+        let shown: Vec<_> = index
+            .plugins
+            .iter()
+            .filter_map(|e| media.entry_for(e))
+            .collect();
+        println!(
+            "media: {} cover(s) and {} screenshot(s) for {} plugin(s), serial {}",
+            shown.iter().filter(|m| m.cover.is_some()).count(),
+            shown.iter().map(|m| m.screenshots.len()).sum::<usize>(),
+            shown.len(),
+            media.serial
+        );
+    }
     match (index.packages, &base) {
         (Packages::GithubReleases, None) => println!(
             "The packages are in GitHub releases and were not checked; add --remote \
@@ -447,7 +712,7 @@ pub(crate) fn check(
                 .first()
                 .and_then(|entry| index.package_url(base, entry).ok());
             println!(
-                "Downloaded and checked {} package(s) from {}.",
+                "Downloaded and checked {} package(s) and {images_downloaded} image(s) from {}.",
                 index.plugins.len(),
                 index::origin_of(first.as_deref().unwrap_or(base))
             )
@@ -477,9 +742,10 @@ fn remote_problems(base: &str, index: &Index, fetch: &dyn Fetch) -> Vec<String> 
 }
 
 /// Every listed package in the tree checked against its entry, and every unlisted file
-/// in the packages directory, as messages. With packages in GitHub releases, any file
-/// there is unlisted.
-fn problems_with_packages(dir: &Path, index: &Index) -> Vec<String> {
+/// in the packages directory (the covers and screenshots `media` pins for listed
+/// packages are listed), as messages. With packages in GitHub releases, any file there
+/// is unlisted.
+fn problems_with_packages(dir: &Path, index: &Index, media: Option<&Media>) -> Vec<String> {
     let mut problems = Vec::new();
     let in_tree = index.packages == Packages::Tree;
     for entry in index.plugins.iter().filter(|_| in_tree) {
@@ -488,7 +754,12 @@ fn problems_with_packages(dir: &Path, index: &Index) -> Vec<String> {
         }
     }
     let listed: Vec<String> = if in_tree {
-        index.plugins.iter().map(Entry::package_path).collect()
+        index
+            .plugins
+            .iter()
+            .map(Entry::package_path)
+            .chain(listing_media::listed_paths(index, media))
+            .collect()
     } else {
         Vec::new()
     };

@@ -27,7 +27,7 @@ dbg_macro = "warn"
 [workspace.dependencies]
 # Package format, marketplace indexes, signing and key files: the code the browser
 # verifies what this tool writes with.
-package = { git = "https://github.com/uqlock/commons", tag = "v0.2.0" }
+package = { git = "https://github.com/uqlock/commons", branch = "feat/marketplace-covers" }
 # Marketplace keys, salts and nonces from the operating system's CSPRNG.
 getrandom = "0.4.3"
 # SHA-256 of the packages an index lists, as the browser checks them; the SHA-2

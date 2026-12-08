@@ -12,6 +12,7 @@
 use package::index::MAX_LOCATION;
 use package::key::PublicKey;
 use package::manifest::{MAX_PUBLISHER_NAME, check_id};
+use package::media::{self, MAX_SCREENSHOTS};
 use package::version::Version;
 use serde::Deserialize;
 
@@ -65,6 +66,19 @@ pub(crate) struct Plugin {
     pub url: String,
     /// The package's SHA-256.
     pub sha256: [u8; 32],
+    /// The cover to show with that version, hosted by the publisher.
+    pub cover: Option<RemoteImage>,
+    /// The screenshots to show with it, in order, at most [`MAX_SCREENSHOTS`].
+    pub screenshots: Vec<RemoteImage>,
+}
+
+/// A cover or screenshot a plugin file names: where the publisher hosts it, its
+/// SHA-256, and for a screenshot its caption.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RemoteImage {
+    pub url: String,
+    pub sha256: [u8; 32],
+    pub caption: Option<String>,
 }
 
 mod raw {
@@ -85,6 +99,24 @@ mod raw {
         pub publisher: String,
         pub source: String,
         pub package: Package,
+        pub cover: Option<Image>,
+        #[serde(default)]
+        pub screenshots: Vec<Screenshot>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct Image {
+        pub url: String,
+        pub sha256: String,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct Screenshot {
+        pub url: String,
+        pub sha256: String,
+        pub caption: String,
     }
 
     #[derive(Deserialize)]
@@ -160,7 +192,8 @@ pub(crate) fn parse_publisher(stem: &str, bytes: &[u8]) -> Result<Publisher, Str
 /// Parses the plugin file `bytes` named `stem` (`<stem>.toml`): `id` (the stem),
 /// `publisher` (a publisher file's short fingerprint), `source` (an HTTPS address) and
 /// `[package]` with `version`, `url` (HTTPS) and `sha256` (64 lowercase hex digits),
-/// nothing else. Plain-HTTP package addresses on the loopback interface are accepted
+/// and optionally `[cover]` (`url`, `sha256`) and up to [`MAX_SCREENSHOTS`]
+/// `[[screenshots]]` (`url`, `sha256`, `caption`), nothing else. Plain-HTTP package addresses on the loopback interface are accepted
 /// only with `local_http`, for tests against a local server.
 pub(crate) fn parse_plugin(stem: &str, bytes: &[u8], local_http: bool) -> Result<Plugin, String> {
     let shown = file_path(PLUGINS_DIR, stem);
@@ -184,6 +217,45 @@ pub(crate) fn parse_plugin(stem: &str, bytes: &[u8], local_http: bool) -> Result
     let sha256 = sha256_hex(&raw.package.sha256).ok_or_else(|| {
         fail("package.sha256 is not 64 lowercase hexadecimal digits (sha256sum's output)".into())
     })?;
+    let image = |field: String, url: String, sha256: &str, caption: Option<String>| {
+        check_https(&url, local_http).map_err(|why| fail(format!("{field}.url {why}")))?;
+        let sha256 = sha256_hex(sha256).ok_or_else(|| {
+            fail(format!(
+                "{field}.sha256 is not 64 lowercase hexadecimal digits (sha256sum's output)"
+            ))
+        })?;
+        if let Some(caption) = &caption {
+            media::check_caption(caption).map_err(|why| fail(format!("{field}.{why}")))?;
+        }
+        Ok::<_, String>(RemoteImage {
+            url,
+            sha256,
+            caption,
+        })
+    };
+    let cover = raw
+        .cover
+        .map(|c| image("cover".to_string(), c.url, &c.sha256, None))
+        .transpose()?;
+    if raw.screenshots.len() > MAX_SCREENSHOTS {
+        return Err(fail(format!(
+            "names {} screenshots; at most {MAX_SCREENSHOTS} are shown",
+            raw.screenshots.len()
+        )));
+    }
+    let screenshots = raw
+        .screenshots
+        .into_iter()
+        .enumerate()
+        .map(|(n, s)| {
+            image(
+                format!("screenshots[{n}]"),
+                s.url,
+                &s.sha256,
+                Some(s.caption),
+            )
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     Ok(Plugin {
         id: raw.id,
         publisher: raw.publisher,
@@ -191,6 +263,8 @@ pub(crate) fn parse_plugin(stem: &str, bytes: &[u8], local_http: bool) -> Result
         version,
         url: raw.package.url,
         sha256,
+        cover,
+        screenshots,
     })
 }
 
@@ -484,6 +558,87 @@ mod tests {
              [package]\nversion = \"0.1.0\"\nurl = {URL:?}\nsha256 = {SHA:?}\n"
         );
         assert!(parse_plugin(id, repeated.as_bytes(), false).is_err());
+    }
+
+    #[test]
+    fn a_plugin_file_may_name_a_cover_and_screenshots() {
+        let fp = key().fingerprint().to_string();
+        let id = "org.example.hello";
+        let text = format!(
+            "{}\n[cover]\nurl = \"https://example.org/cover.webp\"\nsha256 = {SHA:?}\n\n\
+             [[screenshots]]\nurl = \"https://example.org/1.png\"\nsha256 = {SHA:?}\n\
+             caption = \"The answer in the address bar\"\n",
+            plugin_text(id, &fp, URL, SHA)
+        );
+        let plugin = parse_plugin(id, text.as_bytes(), false).unwrap();
+        assert_eq!(plugin.cover.unwrap().url, "https://example.org/cover.webp");
+        assert_eq!(
+            plugin.screenshots[0].caption.as_deref(),
+            Some("The answer in the address bar")
+        );
+        let plain = parse_plugin(id, plugin_text(id, &fp, URL, SHA).as_bytes(), false).unwrap();
+        assert!(plain.cover.is_none() && plain.screenshots.is_empty());
+    }
+
+    #[test]
+    fn hostile_images_in_plugin_files_are_refused() {
+        let fp = key().fingerprint().to_string();
+        let id = "org.example.hello";
+        let base = plugin_text(id, &fp, URL, SHA);
+        let shot = |url: &str, sha: &str, caption: &str| {
+            format!("\n[[screenshots]]\nurl = {url:?}\nsha256 = {sha:?}\ncaption = {caption:?}\n")
+        };
+        let cases: Vec<(String, &str)> = vec![
+            (
+                format!("{base}\n[cover]\nurl = \"http://example.org/c.png\"\nsha256 = {SHA:?}\n"),
+                "cover.url",
+            ),
+            (
+                format!("{base}\n[cover]\nurl = \"https://example.org/c.png\"\nsha256 = \"00\"\n"),
+                "cover.sha256",
+            ),
+            (
+                format!(
+                    "{base}\n[cover]\nurl = \"https://example.org/c.png\"\nsha256 = {SHA:?}\ncaption = \"x\"\n"
+                ),
+                "unknown field",
+            ),
+            (
+                format!(
+                    "{base}{}",
+                    shot("https://user@example.org/1.png", SHA, "One")
+                ),
+                "screenshots[0].url",
+            ),
+            (
+                format!("{base}{}", shot("https://example.org/1.png", SHA, "")),
+                "caption is empty",
+            ),
+            (
+                format!(
+                    "{base}\n[[screenshots]]\nurl = \"https://example.org/1.png\"\n\
+                     sha256 = {SHA:?}\ncaption = \"Bidi \\u202Egnp\"\n"
+                ),
+                "U+202E",
+            ),
+            (
+                format!(
+                    "{base}\n[[screenshots]]\nurl = \"https://example.org/1.png\"\nsha256 = {SHA:?}\n"
+                ),
+                "missing field",
+            ),
+            (
+                format!(
+                    "{base}{}",
+                    shot("https://example.org/1.png", SHA, "Again").repeat(7)
+                ),
+                "names 7 screenshots",
+            ),
+        ];
+        for (text, expected) in cases {
+            let error = parse_plugin(id, text.as_bytes(), false).unwrap_err();
+            assert!(error.contains(expected), "{text}: {error}");
+        }
     }
 
     #[test]

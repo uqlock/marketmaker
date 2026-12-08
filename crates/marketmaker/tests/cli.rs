@@ -1035,3 +1035,450 @@ fn submission_command_line_mistakes_are_usage_errors() {
         failed(marketmaker(&dir, args), 2);
     }
 }
+
+// ------------------------------------------------------------------ covers and screenshots
+
+/// CRC-32 as PNG uses it.
+fn crc32(parts: &[&[u8]]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for byte in parts.iter().flat_map(|p| p.iter()) {
+        crc ^= u32::from(*byte);
+        for _ in 0..8 {
+            crc = if crc & 1 == 1 {
+                (crc >> 1) ^ 0xEDB8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    !crc
+}
+
+fn png_chunk(kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
+    let mut out = (data.len() as u32).to_be_bytes().to_vec();
+    out.extend_from_slice(kind);
+    out.extend_from_slice(data);
+    out.extend_from_slice(&crc32(&[kind, data]).to_be_bytes());
+    out
+}
+
+/// A PNG of `width` by `height` whose structure holds (the image data is not a valid
+/// stream: nothing here decodes pixels), padded with a text chunk of `padding` bytes.
+fn png(width: u32, height: u32, padding: usize) -> Vec<u8> {
+    let mut ihdr = width.to_be_bytes().to_vec();
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
+    let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+    out.extend(png_chunk(b"IHDR", &ihdr));
+    if padding > 0 {
+        out.extend(png_chunk(b"tEXt", &vec![b'a'; padding]));
+    }
+    out.extend(png_chunk(b"IDAT", &[0x78, 0x9C, 0, 0, 0, 1]));
+    out.extend(png_chunk(b"IEND", &[]));
+    out
+}
+
+/// Writes a listing of a 1600x900 cover and two screenshots under `media/`.
+fn listing(dir: &Scratch) -> String {
+    dir.write("media/cover.png", &png(1600, 900, 0));
+    dir.write("media/shots/one.png", &png(1600, 1000, 0));
+    dir.write("media/shots/two.png", &png(1280, 800, 1));
+    dir.write(
+        "media/listing.toml",
+        br#"cover = "cover.png"
+
+[[screenshots]]
+file = "shots/one.png"
+caption = "Today's weather in the new tab"
+
+[[screenshots]]
+file = "shots/two.png"
+caption = "Choosing a city"
+"#,
+    );
+    "media/listing.toml".to_string()
+}
+
+fn media_of(dir: &Scratch) -> package::media::Media {
+    let bytes = fs::read(dir.path("market/media.json")).unwrap();
+    let signature = fs::read(dir.path("market/media.json.sig")).unwrap();
+    package::media::open(&bytes, &signature, &public_key(&dir.path("market.key"))).unwrap()
+}
+
+fn tree_market(dir: &Scratch) {
+    new_key(dir, "market.key");
+    new_key(dir, "publisher.key");
+    ok(marketplace(
+        dir,
+        &[
+            "init",
+            "market",
+            "--name",
+            "Example plugins",
+            "--key",
+            "market.key",
+        ],
+    ));
+}
+
+#[test]
+fn a_listing_signs_covers_and_screenshots_beside_the_package_and_leaves_the_index_alone() {
+    let dir = Scratch::new("media");
+    tree_market(&dir);
+    let first = signed_package(&dir, "1.2.0", "publisher.key");
+    let listing = listing(&dir);
+    let out = ok(marketplace(
+        &dir,
+        &[
+            "add",
+            "market",
+            &first,
+            "--key",
+            "market.key",
+            "--media",
+            &listing,
+        ],
+    ));
+    assert!(out.contains("with a cover and screenshots"), "{out}");
+    // The index is what browsers that know nothing of media read: no field of it
+    // changes, and it opens with the strict parser.
+    let raw = fs::read_to_string(dir.path("market/index.json")).unwrap();
+    assert!(
+        !raw.contains("cover") && !raw.contains("screenshot"),
+        "{raw}"
+    );
+    let entry = index_of(&dir).entry(WEATHER).unwrap().clone();
+    let media = media_of(&dir);
+    assert_eq!(media.serial, 1);
+    let pinned = media.entry_for(&entry).unwrap();
+    let cover = pinned.cover.as_ref().unwrap();
+    assert_eq!((cover.width, cover.height), (1600, 900));
+    assert_eq!(pinned.screenshots.len(), 2);
+    assert_eq!(pinned.screenshots[1].caption, "Choosing a city");
+    for (file, source) in [
+        ("cover.png", "media/cover.png"),
+        ("screenshot-1.png", "media/shots/one.png"),
+        ("screenshot-2.png", "media/shots/two.png"),
+    ] {
+        assert_eq!(
+            fs::read(dir.path(&format!("market/packages/{WEATHER}/{WEATHER}-1.2.0-{file}")))
+                .unwrap(),
+            fs::read(dir.path(source)).unwrap()
+        );
+    }
+    let out = ok(check_market(&dir));
+    assert!(
+        out.contains("media: 1 cover(s) and 2 screenshot(s) for 1 plugin(s)"),
+        "{out}"
+    );
+
+    // A changed image no longer matches its pin.
+    let shot = dir.path(&format!(
+        "market/packages/{WEATHER}/{WEATHER}-1.2.0-screenshot-2.png"
+    ));
+    let good = fs::read(&shot).unwrap();
+    fs::write(&shot, png(1280, 800, 2)).unwrap();
+    let error = failed(check_market(&dir), 1);
+    assert!(
+        error.contains("screenshot-2.png") && error.contains("bytes"),
+        "{error}"
+    );
+    fs::write(&shot, &good).unwrap();
+    // A media file edited by hand no longer verifies.
+    let media_path = dir.path("market/media.json");
+    let text = fs::read_to_string(&media_path).unwrap();
+    fs::write(
+        &media_path,
+        text.replace("Choosing a city", "Choosing a town"),
+    )
+    .unwrap();
+    let error = failed(check_market(&dir), 1);
+    assert!(error.contains("does not verify"), "{error}");
+    fs::write(&media_path, text).unwrap();
+    // A signature without its file, and the reverse, are refused.
+    fs::rename(dir.path("market/media.json.sig"), dir.path("sig")).unwrap();
+    let error = failed(check_market(&dir), 1);
+    assert!(error.contains("has no signature"), "{error}");
+    fs::rename(dir.path("sig"), dir.path("market/media.json.sig")).unwrap();
+    ok(check_market(&dir));
+
+    // A new version without a listing drops the earlier version's media and files.
+    let second = signed_package(&dir, "1.3.0", "publisher.key");
+    let out = ok(marketplace(
+        &dir,
+        &["add", "market", &second, "--key", "market.key"],
+    ));
+    assert!(out.contains("cover and screenshots were dropped"), "{out}");
+    let media = media_of(&dir);
+    assert_eq!((media.serial, media.plugins.len()), (2, 0));
+    assert!(
+        !dir.path(&format!(
+            "market/packages/{WEATHER}/{WEATHER}-1.2.0-cover.png"
+        ))
+        .exists()
+    );
+    ok(check_market(&dir));
+
+    // `media set` gives the listed version media without touching the index.
+    let index_before = fs::read(dir.path("market/index.json")).unwrap();
+    ok(marketplace(
+        &dir,
+        &[
+            "media",
+            "set",
+            "market",
+            WEATHER,
+            "--media",
+            &listing,
+            "--key",
+            "market.key",
+        ],
+    ));
+    assert_eq!(
+        fs::read(dir.path("market/index.json")).unwrap(),
+        index_before
+    );
+    let entry = index_of(&dir).entry(WEATHER).unwrap().clone();
+    assert_eq!(
+        media_of(&dir).entry_for(&entry).unwrap().screenshots.len(),
+        2
+    );
+    assert!(
+        dir.path(&format!(
+            "market/packages/{WEATHER}/{WEATHER}-1.3.0-cover.png"
+        ))
+        .is_file()
+    );
+    ok(check_market(&dir));
+    // An image in the packages directory that no media file lists is a problem.
+    dir.write(
+        &format!("market/packages/{WEATHER}/{WEATHER}-1.3.0-screenshot-3.png"),
+        &png(1280, 800, 0),
+    );
+    let error = failed(check_market(&dir), 1);
+    assert!(error.contains("is not listed in the index"), "{error}");
+    fs::remove_file(dir.path(&format!(
+        "market/packages/{WEATHER}/{WEATHER}-1.3.0-screenshot-3.png"
+    )))
+    .unwrap();
+
+    ok(marketplace(
+        &dir,
+        &["media", "remove", "market", WEATHER, "--key", "market.key"],
+    ));
+    assert!(media_of(&dir).plugins.is_empty());
+    assert!(
+        !dir.path(&format!(
+            "market/packages/{WEATHER}/{WEATHER}-1.3.0-cover.png"
+        ))
+        .exists()
+    );
+    ok(check_market(&dir));
+    let error = failed(
+        marketplace(
+            &dir,
+            &["media", "remove", "market", WEATHER, "--key", "market.key"],
+        ),
+        1,
+    );
+    assert!(error.contains("lists no media for"), "{error}");
+}
+
+#[test]
+fn hostile_listings_are_refused_before_anything_changes() {
+    let dir = Scratch::new("media-hostile");
+    tree_market(&dir);
+    let package = signed_package(&dir, "1.2.0", "publisher.key");
+    let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="900"><script>alert(1)</script></svg>"#;
+    let seven = "[[screenshots]]\nfile = \"shot.png\"\ncaption = \"Again\"\n".repeat(7);
+    let cases: Vec<(&str, Vec<u8>, &str, &str)> = vec![
+        (
+            "cover.png",
+            svg.to_vec(),
+            "cover = \"cover.png\"",
+            "not a PNG, JPEG or WebP",
+        ),
+        (
+            "cover.svg",
+            svg.to_vec(),
+            "cover = \"cover.svg\"",
+            "not a .png, .jpg, .jpeg or .webp file",
+        ),
+        (
+            "cover.webp",
+            png(1600, 900, 0),
+            "cover = \"cover.webp\"",
+            "is a png image named as a webp",
+        ),
+        (
+            "cover.png",
+            png(1600, 1200, 0),
+            "cover = \"cover.png\"",
+            "a cover is exactly 16:9",
+        ),
+        (
+            "cover.png",
+            png(4096, 2304, 0),
+            "cover = \"cover.png\"",
+            "a cover is exactly 16:9",
+        ),
+        (
+            "cover.png",
+            png(1600, 900, 1024 * 1024),
+            "cover = \"cover.png\"",
+            "larger than 1048576 bytes",
+        ),
+        (
+            "cover.png",
+            png(1600, 900, 0)[..60].to_vec(),
+            "cover = \"cover.png\"",
+            "truncated",
+        ),
+        (
+            "shot.png",
+            png(800, 1280, 0),
+            "[[screenshots]]\nfile = \"shot.png\"\ncaption = \"Tall\"",
+            "a screenshot is",
+        ),
+        (
+            "shot.png",
+            png(1280, 800, 0),
+            "[[screenshots]]\nfile = \"shot.png\"\ncaption = \"A\u{202E}gnp.exe\"",
+            "U+202E",
+        ),
+        (
+            "shot.png",
+            png(1280, 800, 0),
+            "[[screenshots]]\nfile = \"shot.png\"\ncaption = \"\"",
+            "caption is empty",
+        ),
+        (
+            "shot.png",
+            png(1280, 800, 0),
+            "[[screenshots]]\nfile = \"shot.png\"",
+            "missing field `caption`",
+        ),
+        (
+            "cover.png",
+            png(1600, 900, 0),
+            "cover = \"cover.png\"\nicon = \"cover.png\"",
+            "unknown field `icon`",
+        ),
+        (
+            "cover.png",
+            png(1600, 900, 0),
+            "cover = \"missing.png\"",
+            "cannot open",
+        ),
+        (
+            "cover.png",
+            png(1600, 900, 0),
+            "",
+            "names neither a cover nor a screenshot",
+        ),
+        ("shot.png", png(1280, 800, 0), &seven, "names 7 screenshots"),
+    ];
+    let index_before = fs::read(dir.path("market/index.json")).unwrap();
+    for (file, bytes, listing, expected) in &cases {
+        let _ = fs::remove_dir_all(dir.path("hostile"));
+        dir.write(&format!("hostile/{file}"), bytes);
+        dir.write("hostile/listing.toml", listing.as_bytes());
+        let error = failed(
+            marketplace(
+                &dir,
+                &[
+                    "add",
+                    "market",
+                    &package,
+                    "--key",
+                    "market.key",
+                    "--media",
+                    "hostile/listing.toml",
+                ],
+            ),
+            1,
+        );
+        assert!(error.contains(expected), "{listing}: {error}");
+        assert_eq!(
+            fs::read(dir.path("market/index.json")).unwrap(),
+            index_before,
+            "{listing}"
+        );
+        assert!(!dir.path("market/media.json").exists(), "{listing}");
+        assert!(!dir.path("market/packages").exists(), "{listing}");
+    }
+}
+
+#[test]
+fn media_for_packages_in_releases_wait_beside_them_for_upload() {
+    let dir = Scratch::new("media-releases");
+    new_key(&dir, "market.key");
+    new_key(&dir, "publisher.key");
+    ok(marketplace(
+        &dir,
+        &[
+            "init",
+            "market",
+            "--name",
+            "Example plugins",
+            "--key",
+            "market.key",
+            "--packages",
+            "github-releases",
+        ],
+    ));
+    let package = signed_package(&dir, "1.2.0", "publisher.key");
+    let listing = listing(&dir);
+    let out = ok(marketplace(
+        &dir,
+        &[
+            "add",
+            "market",
+            &package,
+            "--key",
+            "market.key",
+            "--media",
+            &listing,
+        ],
+    ));
+    let tag = format!("{WEATHER}-1.2.0");
+    let upload = format!("market/upload/{tag}");
+    assert!(
+        out.contains(&format!("{upload}/{WEATHER}-1.2.0-screenshot-2.png")),
+        "{out}"
+    );
+    assert!(out.contains("Attach them to a release tagged"), "{out}");
+    for file in ["cover.png", "screenshot-1.png", "screenshot-2.png"] {
+        assert!(
+            dir.path(&format!("{upload}/{WEATHER}-1.2.0-{file}"))
+                .is_file()
+        );
+    }
+    assert!(!dir.path("market/packages").exists());
+    let out = ok(check_market(&dir));
+    assert!(
+        out.contains("media: 1 cover(s) and 2 screenshot(s)"),
+        "{out}"
+    );
+    // `media set` with --upload puts the images where it says.
+    ok(marketplace(
+        &dir,
+        &[
+            "media",
+            "set",
+            "market",
+            WEATHER,
+            "--media",
+            &listing,
+            "--key",
+            "market.key",
+            "--upload",
+            "elsewhere",
+        ],
+    ));
+    assert!(
+        dir.path(&format!("elsewhere/{tag}/{WEATHER}-1.2.0-cover.png"))
+            .is_file()
+    );
+    assert_eq!(media_of(&dir).serial, 2);
+}

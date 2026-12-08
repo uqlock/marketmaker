@@ -19,7 +19,7 @@
 
 use crate::marketplace::{check_bytes, checked_package, read_index};
 use crate::registry::{
-    self, PLUGINS_DIR, PUBLISHERS_DIR, Plugin, Publisher, file_path, hex, stem_in,
+    self, PLUGINS_DIR, PUBLISHERS_DIR, Plugin, Publisher, RemoteImage, file_path, hex, stem_in,
 };
 use crate::remote::{Fetch, download};
 use crate::review::{Label, review};
@@ -27,6 +27,7 @@ use crate::{Failure, read_bounded, write_replacing};
 use package::container::MAX_PACKAGE;
 use package::index::{self, INDEX_FILE, Index, Packages, Pin};
 use package::key::PublicKey;
+use package::media::{self, Image, Role};
 use package::rotation::{KeyDecision, accept_key};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -54,6 +55,38 @@ struct Accepted {
     name: String,
     labels: BTreeSet<Label>,
     notes: Vec<String>,
+    /// The cover, then the screenshots, downloaded and checked.
+    images: Vec<Fetched>,
+}
+
+/// A cover or screenshot of a submission, downloaded and checked.
+#[derive(Debug)]
+struct Fetched {
+    role: Role,
+    image: Image,
+    caption: Option<String>,
+    bytes: Vec<u8>,
+}
+
+/// Downloads `remote` for `role`, at most the role's byte limit, and checks it: the
+/// SHA-256 the plugin file gives before anything else, then the image itself.
+fn fetch_image(remote: &RemoteImage, role: Role, fetch: &dyn Fetch) -> Result<Fetched, String> {
+    let bytes = download(fetch, &remote.url, role.max_bytes())?;
+    if <[u8; 32]>::from(Sha256::digest(&bytes)) != remote.sha256 {
+        return Err(format!(
+            "the image at {} has the SHA-256 {}, not the {} its plugin file gives",
+            remote.url,
+            hex(&Sha256::digest(&bytes)),
+            hex(&remote.sha256)
+        ));
+    }
+    let image = media::inspect(&bytes, role).map_err(|why| format!("{}: {why}", remote.url))?;
+    Ok(Fetched {
+        role,
+        image,
+        caption: remote.caption.clone(),
+        bytes,
+    })
 }
 
 /// Opens the index in `dir` with the marketplace's key: the one `fingerprint` names
@@ -263,12 +296,27 @@ fn check_plugin(
     };
     let (labels, review_notes) = review(previous.as_ref(), &manifest);
     notes.extend(review_notes);
+    let mut images = Vec::new();
+    if let Some(cover) = &plugin.cover {
+        images.push(fetch_image(cover, Role::Cover, fetch)?);
+    }
+    for shot in &plugin.screenshots {
+        images.push(fetch_image(shot, Role::Screenshot, fetch)?);
+    }
+    if !images.is_empty() {
+        notes.push(format!(
+            "the plugin file shows {} image(s) with the listing: look at them, they appear on \
+             the marketplace's pages as they are",
+            images.len()
+        ));
+    }
     let name = manifest.name.clone();
     Ok(Accepted {
         bytes,
         name,
         labels,
         notes,
+        images,
     })
 }
 
@@ -766,6 +814,12 @@ pub(crate) fn fetch(
             .map_err(|err| format!("cannot create {}: {err}", parent.display()))?;
     }
     write_replacing(&target, &accepted.bytes)?;
+    let listing = match target.parent() {
+        Some(parent) if !accepted.images.is_empty() => {
+            Some(write_listing(parent, &plugin, &accepted.images)?)
+        }
+        _ => None,
+    };
     println!(
         "{} {} ({}) by {} ({}): every check passed",
         plugin.id, plugin.version, accepted.name, publisher.name, plugin.publisher
@@ -777,8 +831,52 @@ pub(crate) fn fetch(
          base branch, and are not shown here)"
     );
     println!("package: {}", target.display());
+    if let Some(listing) = &listing {
+        println!(
+            "cover and screenshots: {} (list them with marketmaker add --media {})",
+            listing.display(),
+            listing.display()
+        );
+    }
     println!("release tag: {tag}");
     Ok(())
+}
+
+/// Writes the images of a submission into `dir` under the names readers derive, and
+/// a listing file naming them for `marketmaker add --media`; returns its path.
+fn write_listing(dir: &Path, plugin: &Plugin, images: &[Fetched]) -> Result<PathBuf, String> {
+    let mut cover = String::new();
+    let mut screenshots = String::new();
+    let mut number = 0;
+    for fetched in images {
+        let file = match fetched.role {
+            Role::Cover => media::cover_file(&plugin.id, &plugin.version, fetched.image.kind),
+            Role::Screenshot => {
+                number += 1;
+                media::screenshot_file(&plugin.id, &plugin.version, number, fetched.image.kind)
+            }
+        };
+        write_replacing(&dir.join(&file), &fetched.bytes)?;
+        match fetched.role {
+            Role::Cover => cover = format!("cover = {}\n", toml_string(&file)),
+            Role::Screenshot => screenshots.push_str(&format!(
+                "\n[[screenshots]]\nfile = {}\ncaption = {}\n",
+                toml_string(&file),
+                toml_string(fetched.caption.as_deref().unwrap_or_default())
+            )),
+        }
+    }
+    let listing = format!("# Written by marketmaker submission fetch.\n{cover}{screenshots}");
+    let path = dir.join("listing.toml");
+    write_replacing(&path, listing.as_bytes())?;
+    Ok(path)
+}
+
+/// `text` as a TOML basic string. Captions are plain text (no control characters, as
+/// `package::media::check_caption` holds them), so only quotes and backslashes need
+/// escaping.
+fn toml_string(text: &str) -> String {
+    format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
 #[cfg(test)]

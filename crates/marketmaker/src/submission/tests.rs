@@ -115,6 +115,8 @@ fn plugin(version: &str, bytes: &[u8], seed: u8) -> Plugin {
         version: Version::parse(version).unwrap(),
         url: URL.to_string(),
         sha256: Sha256::digest(bytes).into(),
+        cover: None,
+        screenshots: Vec::new(),
     }
 }
 
@@ -686,4 +688,86 @@ fn the_result_file_lists_label_names() {
         result_json(&labels),
         "{\"labels\": [\"sensitive\", \"new-publisher\"]}\n"
     );
+}
+
+#[test]
+fn a_submission_s_images_are_checked_and_written_with_a_listing() {
+    use crate::media::tests::png;
+    use crate::registry::RemoteImage;
+    let bytes = weather("1.3.0", 2, &[]);
+    let cover = png(1600, 900, 0);
+    let shot = png(1280, 800, 0);
+    let cover_url = "https://github.com/alice/weather/releases/download/v1.3.0/cover.png";
+    let shot_url = "https://github.com/alice/weather/releases/download/v1.3.0/shot.png";
+    let remote = |url: &str, bytes: &[u8], caption: Option<&str>| RemoteImage {
+        url: url.to_string(),
+        sha256: Sha256::digest(bytes).into(),
+        caption: caption.map(str::to_string),
+    };
+    let mut submitted = plugin("1.3.0", &bytes, 2);
+    submitted.cover = Some(remote(cover_url, &cover, None));
+    submitted.screenshots = vec![remote(shot_url, &shot, Some("A \"quoted\" city"))];
+    let served = serving(&[(URL, &bytes), (cover_url, &cover), (shot_url, &shot)]);
+    let accepted = check_plugin(
+        &submitted,
+        &publisher("Example Org", 2),
+        &[],
+        &listed(Vec::new()),
+        &served,
+    )
+    .unwrap();
+    assert_eq!(accepted.images.len(), 2);
+    assert!(accepted.notes.iter().any(|n| n.contains("2 image(s)")));
+
+    // The listing `fetch` writes is the one `add --media` reads back.
+    let dir = std::env::temp_dir().join(format!("marketmaker-listing-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let path = write_listing(&dir, &submitted, &accepted.images).unwrap();
+    let listing = crate::media::read_listing(&path).unwrap();
+    assert_eq!(listing.cover.unwrap().1, cover);
+    assert_eq!(listing.screenshots[0].0.caption, "A \"quoted\" city");
+    assert!(
+        dir.join("org.example.weather-1.3.0-screenshot-1.png")
+            .is_file()
+    );
+    fs::remove_dir_all(&dir).unwrap();
+
+    // An image that is not the one the plugin file pins, or not an image at all.
+    let other = png(1280, 800, 1);
+    let served = serving(&[(URL, &bytes), (cover_url, &cover), (shot_url, &other)]);
+    let error = check_plugin(
+        &submitted,
+        &publisher("Example Org", 2),
+        &[],
+        &listed(Vec::new()),
+        &served,
+    )
+    .unwrap_err();
+    assert!(error.contains("SHA-256"), "{error}");
+    let svg = b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>".to_vec();
+    submitted.cover = Some(remote(cover_url, &svg, None));
+    let served = serving(&[(URL, &bytes), (cover_url, &svg), (shot_url, &shot)]);
+    let error = check_plugin(
+        &submitted,
+        &publisher("Example Org", 2),
+        &[],
+        &listed(Vec::new()),
+        &served,
+    )
+    .unwrap_err();
+    assert!(error.contains("not a PNG, JPEG or WebP"), "{error}");
+    // A cover over its byte limit fails while it downloads.
+    let big = vec![0u8; 1024 * 1024 + 1];
+    submitted.cover = Some(remote(cover_url, &big, None));
+    let served = serving(&[(URL, &bytes), (cover_url, &big), (shot_url, &shot)]);
+    let error = check_plugin(
+        &submitted,
+        &publisher("Example Org", 2),
+        &[],
+        &listed(Vec::new()),
+        &served,
+    )
+    .unwrap_err();
+    assert!(error.contains("over 1048576 bytes"), "{error}");
 }

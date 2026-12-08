@@ -76,6 +76,50 @@ from the address the browser will use, following GitHub's redirect to its asset 
 under the browser's rules, and checks it against the index; run it in CI after each
 push.
 
+### Covers and screenshots
+
+A marketplace can show a cover and up to six screenshots for each plugin it lists. A
+listing file names them, with paths relative to it:
+
+```toml
+cover = "cover.webp"
+
+[[screenshots]]
+file = "screenshots/1.webp"
+caption = "Percentages and units answered in the address bar"
+```
+
+```sh
+marketmaker add market org.example.hello-0.1.0.nlplugin --key market.key --media listing/listing.toml
+marketmaker media set market org.example.hello --media listing/listing.toml --key market.key
+marketmaker media remove market org.example.hello --key market.key
+```
+
+| | Cover | Screenshot |
+|---|---|---|
+| Formats | PNG, JPEG or WebP, under the matching extension (`.png`, `.jpg`/`.jpeg`, `.webp`); no SVG, no animation | the same |
+| Size | exactly 16:9, from 960 by 540 to 3840 by 2160 pixels | landscape, from square to 21:9, 640 to 3840 wide, 360 to 2400 high |
+| File | at most 1 MiB | at most 2 MiB |
+| Text | the plugin's name stands for it | a caption of 1 to 140 characters, shown with it and read out in its place |
+
+Each image is read from its own bytes, never trusted by its name: the type is sniffed,
+the dimensions are read from its headers after its structure is walked (PNG chunks
+and their CRCs, JPEG markers up to the scan, WebP chunks), and anything else is
+refused before the key is opened. The images are signed in `media.json` beside the
+index (`media.json.sig`), each pinned by type, dimensions, size and SHA-256, and put
+beside the package: in `packages/<id>/` of the tree, or in the upload directory to be
+attached to the package's release, named `<id>-<version>-cover.<ext>` and
+`<id>-<version>-screenshot-<n>.<ext>`. Readers derive these addresses as they derive a
+package's.
+
+The index does not change: browsers read it strictly and would refuse a marketplace
+whose index had fields they do not know, so media are a file of their own, which
+readers that do not know it never fetch. Each media entry names the package it belongs
+to (id, version and SHA-256): `add` without `--media` drops the earlier version's
+media, and `media set` changes the listed version's without signing the index again.
+`check` verifies `media.json` and every image in the tree; `check --remote` downloads
+the images from their releases too.
+
 ### Submissions from other publishers
 
 A marketplace on GitHub can take plugins from other publishers through pull requests,
@@ -102,6 +146,15 @@ anything by themselves:
   version = "0.1.0"
   url = "https://github.com/example/hello/releases/download/v0.1.0/org.example.hello-0.1.0.nlplugin"
   sha256 = "<sha256sum of the package>"
+
+  [cover]                                   # optional: shown on the marketplace's pages
+  url = "https://github.com/example/hello/releases/download/v0.1.0/cover.webp"
+  sha256 = "<sha256sum of the image>"
+
+  [[screenshots]]                           # optional, up to six
+  url = "https://github.com/example/hello/releases/download/v0.1.0/1.webp"
+  sha256 = "<sha256sum of the image>"
+  caption = "What the screenshot shows"
   ```
 
 CI runs `submission check` on every pull request. It needs no key and reads the pull
@@ -122,7 +175,8 @@ a link. Who may submit comes from the base branch only: an existing publisher fi
 so a new publisher file for a key that already signs listed plugins is refused: a
 maintainer adds those. The package is downloaded over
 HTTPS (redirects only under the browser's rule, at most 16 MiB), its SHA-256 compared
-with the plugin file's before anything else, and then checked as `add` checks it:
+with the plugin file's before anything else (the cover and screenshots likewise, then
+held to the rules above), and then checked as `add` checks it:
 signed by the publisher file's key, a valid manifest whose id, version and publisher
 name are the files', newer than the listed version, and for a listed plugin signed by
 its listed key or one that key rotated to, so no one can take another publisher's id.
@@ -147,13 +201,16 @@ access:
 
 ```sh
 # 1. Network, no key: the same checks against the merged checkout, and the package
-#    written to upload/<id>-<version>/ (prints its path and release tag).
+#    written to upload/<id>-<version>/ (prints its path and release tag), with its
+#    images and a listing.toml naming them when the plugin file has any.
 marketmaker submission fetch . org.example.hello --remote https://raw.githubusercontent.com/<owner>/<repo>/HEAD/
 # 2. Key, no network: list and sign.
-marketmaker add . upload/org.example.hello-0.1.0/org.example.hello-0.1.0.nlplugin --key market.key
-# 3. GitHub, no key: attach the package to its release, commit the index, push.
-gh release create org.example.hello-0.1.0 upload/org.example.hello-0.1.0/org.example.hello-0.1.0.nlplugin
-git add index.json index.json.sig && git commit -m "feat: list org.example.hello 0.1.0"
+marketmaker add . upload/org.example.hello-0.1.0/org.example.hello-0.1.0.nlplugin --key market.key \
+  --media upload/org.example.hello-0.1.0/listing.toml   # only when fetch wrote one
+# 3. GitHub, no key: attach the package (and its images) to its release, commit, push.
+gh release create org.example.hello-0.1.0 upload/org.example.hello-0.1.0/org.example.hello-0.1.0*
+git add index.json index.json.sig   # and media.json, media.json.sig when add wrote them
+git commit -m "feat: list org.example.hello 0.1.0"
 ```
 
 The package is attached to the marketplace's own release because the browser derives

@@ -434,8 +434,8 @@ checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
 name = "package"
-version = "0.2.0"
-source = "git+https://github.com/uqlock/commons?branch=feat%2Fmarketplace-covers#bba789d07e943a2f9d8159d536411a6ebb27b824"
+version = "0.3.0"
+source = "git+https://github.com/uqlock/commons?tag=v0.3.0#e0fe443679d66d6d9a3e209fd38891040761c947"
 dependencies = [
  "argon2",
  "chacha20poly1305",
